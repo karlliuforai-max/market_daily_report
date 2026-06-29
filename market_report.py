@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import os
+import hashlib
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+import akshare as ak
+import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+from dateutil.relativedelta import relativedelta
+from PIL import Image, ImageDraw, ImageFont
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+REPORTS_DIR = BASE_DIR / "reports"
+LOGS_DIR = BASE_DIR / "logs"
+
+SMM_URL = "https://hq.smm.cn/h5/Li2CO3"
+SMM_NEW_ENERGY_URL = "https://newenergy.smm.cn/price/14042-15010-0"
+SMM_PRODUCT_ID = "201102250059"
+SMM_CACHE = DATA_DIR / "smm_battery_lithium_carbonate.csv"
+SMM_NEW_ENERGY_PRODUCTS = [
+    {
+        "product_id": "202304170001",
+        "name": "SMM锂辉石原矿(CIF中国)(周) 1.2%低值(人民币)",
+        "fallback_unit": "元/吨",
+        "price_field": "low",
+        "convert_usd_to_cny": True,
+    },
+    {
+        "product_id": "202309260001",
+        "name": "SMM锂辉石(中国现货) 5%低值",
+        "fallback_unit": "元/吨",
+        "price_field": "low",
+        "convert_usd_to_cny": False,
+    },
+]
+CARD_STYLE_VERSION = "cn-red-up-v1"
+IMAGE_STYLE_VERSION = "market-image-cn-red-up-v1"
+IMAGE_PERIODS = [
+    ("1日", "1日"),
+    ("7日", "7日"),
+    ("30日", "30日"),
+    ("3月", "3个月"),
+    ("6月", "半年"),
+    ("1年", "1年"),
+]
+US_STOCK_NAMES = {
+    "QQQ",
+    "QQQM",
+    "标普500ETF SPY",
+    "标普500ETF VOO",
+    "英伟达 NVDA",
+    "苹果 AAPL",
+    "谷歌 GOOGL",
+    "SpaceX SPCX",
+}
+QDII_NAMES = {"标普500ETF博时 513500", "纳指ETF广发 159941"}
+
+PERIODS: list[tuple[str, relativedelta]] = [
+    ("1日", relativedelta(days=1)),
+    ("7日", relativedelta(days=7)),
+    ("15日", relativedelta(days=15)),
+    ("30日", relativedelta(days=30)),
+    ("3个月", relativedelta(months=3)),
+    ("半年", relativedelta(months=6)),
+    ("1年", relativedelta(years=1)),
+]
+
+
+@dataclass
+class AssetResult:
+    name: str
+    date: str
+    price: float | None
+    unit: str
+    source: str
+    changes: dict[str, float | None]
+    note: str = ""
+    extra_label: str = ""
+    extra_value: float | None = None
+    extra_changes: dict[str, float | None] = field(default_factory=dict)
+
+
+def ensure_dirs() -> None:
+    for directory in (DATA_DIR, REPORTS_DIR, LOGS_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def normalize_series(series: pd.Series) -> pd.Series:
+    result = series.copy()
+    result.index = pd.to_datetime(result.index).tz_localize(None).normalize()
+    result = pd.to_numeric(result, errors="coerce").dropna()
+    result = result[~result.index.duplicated(keep="last")]
+    return result.sort_index()
+
+
+def changes_for(series: pd.Series) -> dict[str, float | None]:
+    if series.empty:
+        return {label: None for label, _ in PERIODS}
+
+    latest_date = series.index.max()
+    latest_price = float(series.loc[latest_date])
+    changes: dict[str, float | None] = {}
+
+    for label, delta in PERIODS:
+        target = latest_date - delta
+        history = series.loc[:target]
+        if history.empty:
+            changes[label] = None
+            continue
+
+        reference_price = float(history.iloc[-1])
+        if reference_price == 0:
+            changes[label] = None
+            continue
+
+        changes[label] = (latest_price / reference_price - 1) * 100
+
+    return changes
+
+
+def historical_values_for(series: pd.Series) -> dict[str, float | None]:
+    if series.empty:
+        return {label: None for label, _ in PERIODS}
+
+    latest_date = series.index.max()
+    values: dict[str, float | None] = {}
+    for label, delta in PERIODS:
+        target = latest_date - delta
+        history = series.loc[:target]
+        values[label] = float(history.iloc[-1]) if not history.empty else None
+    return values
+
+
+def format_price(value: float | None) -> str:
+    if value is None:
+        return "N/A"
+    if abs(value) >= 1000:
+        return f"{value:,.2f}"
+    return f"{value:.2f}"
+
+
+def format_change(value: float | None) -> str:
+    if value is None:
+        return "N/A"
+    return f"{value:+.2f}%"
+
+
+def format_card_change(value: float | None) -> str:
+    text = format_change(value)
+    if value is None:
+        return text
+    color = "red" if value > 0 else "green" if value < 0 else "grey"
+    return f"<font color='{color}'>{text}</font>"
+
+
+def card_color_for_change(value: float | None) -> str | None:
+    if value is None or value == 0:
+        return None
+    return "red" if value > 0 else "green"
+
+
+def image_color_for_change(value: float | None) -> tuple[int, int, int]:
+    if value is None or value == 0:
+        return (17, 24, 39)
+    return (220, 38, 38) if value > 0 else (5, 150, 105)
+
+
+def asset_from_series(name: str, series: pd.Series, unit: str, source: str, note: str = "") -> AssetResult:
+    if series.empty:
+        return AssetResult(name=name, date="N/A", price=None, unit=unit, source=source, changes=changes_for(series), note=note)
+
+    latest_date = series.index.max()
+    return AssetResult(
+        name=name,
+        date=latest_date.strftime("%Y-%m-%d"),
+        price=float(series.loc[latest_date]),
+        unit=unit,
+        source=source,
+        changes=changes_for(series),
+        note=note,
+    )
+
+
+def fetch_us_stock_daily(symbol: str) -> pd.Series:
+    data = ak.stock_us_daily(symbol=symbol)
+    if data.empty:
+        raise RuntimeError(f"akshare stock_us_daily returned no data for {symbol}")
+
+    series = pd.Series(pd.to_numeric(data["close"], errors="coerce").values, index=pd.to_datetime(data["date"]))
+    cutoff = datetime.now() - relativedelta(months=18)
+    return normalize_series(series).loc[cutoff:]
+
+
+def fetch_foreign_futures_daily(symbol: str) -> pd.Series:
+    data = ak.futures_foreign_hist(symbol=symbol)
+    if data.empty:
+        raise RuntimeError(f"akshare futures_foreign_hist returned no data for {symbol}")
+
+    series = pd.Series(pd.to_numeric(data["close"], errors="coerce").values, index=pd.to_datetime(data["date"]))
+    cutoff = datetime.now() - relativedelta(months=18)
+    return normalize_series(series).loc[cutoff:]
+
+
+def fetch_sge_spot_history(symbol: str) -> pd.Series:
+    data = ak.spot_hist_sge(symbol=symbol)
+    if data.empty:
+        raise RuntimeError(f"akshare spot_hist_sge returned no data for {symbol}")
+
+    series = pd.Series(pd.to_numeric(data["close"], errors="coerce").values, index=pd.to_datetime(data["date"]))
+    cutoff = datetime.now() - relativedelta(months=18)
+    return normalize_series(series).loc[cutoff:]
+
+
+def fetch_lithium_futures_main() -> pd.Series:
+    start_date = (datetime.now() - relativedelta(months=14)).strftime("%Y%m%d")
+    data = ak.futures_main_sina(symbol="LC0", start_date=start_date)
+    if data.empty:
+        raise RuntimeError("akshare futures_main_sina returned no data for LC0")
+
+    series = pd.Series(pd.to_numeric(data["收盘价"], errors="coerce").values, index=pd.to_datetime(data["日期"]))
+    return normalize_series(series)
+
+
+def fetch_cn_etf_daily(symbol: str) -> pd.Series:
+    if symbol.startswith("5"):
+        sina_symbol = f"sh{symbol}"
+    else:
+        sina_symbol = f"sz{symbol}"
+    data = ak.fund_etf_hist_sina(symbol=sina_symbol)
+    if data.empty:
+        raise RuntimeError(f"akshare fund_etf_hist_sina returned no data for {symbol}")
+
+    series = pd.Series(pd.to_numeric(data["close"], errors="coerce").values, index=pd.to_datetime(data["date"]))
+    cutoff = datetime.now() - relativedelta(months=18)
+    return normalize_series(series).loc[cutoff:]
+
+
+def load_smm_cache() -> pd.DataFrame:
+    if not SMM_CACHE.exists():
+        return pd.DataFrame(columns=["date", "close"])
+    cache = pd.read_csv(SMM_CACHE)
+    if not {"date", "close"}.issubset(cache.columns):
+        return pd.DataFrame(columns=["date", "close"])
+    return cache[["date", "close"]]
+
+
+def save_smm_cache(records: pd.DataFrame) -> None:
+    clean = records.copy()
+    clean["date"] = pd.to_datetime(clean["date"]).dt.strftime("%Y-%m-%d")
+    clean["close"] = pd.to_numeric(clean["close"], errors="coerce")
+    clean = clean.dropna(subset=["date", "close"]).drop_duplicates(subset=["date"], keep="last").sort_values("date")
+    clean.to_csv(SMM_CACHE, index=False)
+
+
+def fetch_smm_battery_lithium_carbonate() -> tuple[pd.Series, str]:
+    try:
+        response = requests.get(SMM_URL, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        script = soup.find("script", id="__NEXT_DATA__")
+        if not script or not script.string:
+            raise RuntimeError("SMM page did not include __NEXT_DATA__")
+
+        page_data = json.loads(script.string)["props"]["pageProps"]["datas"]
+        records: list[dict[str, object]] = []
+        note = "SMM公开页面稳定提供当日报价；历史涨跌幅依赖本地每日缓存，首次运行时历史周期会显示为 N/A。"
+
+        for block in page_data.get("LCP02", {}).get("data", []):
+            for row in block.get("data", []):
+                if row.get("product_id") == SMM_PRODUCT_ID:
+                    records.append({"date": row.get("renew_date"), "close": row.get("average")})
+
+        fresh = pd.DataFrame(records, columns=["date", "close"])
+        combined = pd.concat([load_smm_cache(), fresh], ignore_index=True)
+        save_smm_cache(combined)
+    except Exception as exc:
+        cached = load_smm_cache()
+        if cached.empty:
+            raise
+        note = f"SMM抓取失败，使用本地缓存；失败原因：{exc}"
+
+    cached = load_smm_cache()
+    series = pd.Series(pd.to_numeric(cached["close"], errors="coerce").values, index=pd.to_datetime(cached["date"]))
+    return normalize_series(series), note
+
+
+def smm_product_cache_path(product_id: str) -> Path:
+    return DATA_DIR / f"smm_product_{product_id}.csv"
+
+
+def load_price_cache(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame(columns=["date", "close"])
+    cache = pd.read_csv(path)
+    if not {"date", "close"}.issubset(cache.columns):
+        return pd.DataFrame(columns=["date", "close"])
+    return cache[["date", "close"]]
+
+
+def save_price_cache(path: Path, records: pd.DataFrame) -> None:
+    clean = records.copy()
+    clean["date"] = pd.to_datetime(clean["date"], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
+    clean["close"] = pd.to_numeric(clean["close"], errors="coerce")
+    clean = clean.dropna(subset=["date", "close"]).drop_duplicates(subset=["date"], keep="last").sort_values("date")
+    clean.to_csv(path, index=False)
+
+
+def price_records_to_series(records: pd.DataFrame) -> pd.Series:
+    if records.empty or not {"date", "close"}.issubset(records.columns):
+        return pd.Series(dtype=float)
+    dates = pd.to_datetime(records["date"], format="mixed", errors="coerce")
+    values = pd.to_numeric(records["close"], errors="coerce")
+    valid_dates = dates.notna()
+    if not valid_dates.any():
+        return pd.Series(dtype=float)
+    series = pd.Series(values[valid_dates].to_numpy(), index=dates[valid_dates])
+    return normalize_series(series)
+
+
+def qdii_premium_cache_path(symbol: str) -> Path:
+    return DATA_DIR / f"qdii_premium_{symbol}.csv"
+
+
+def qdii_nav_cache_path(symbol: str) -> Path:
+    return DATA_DIR / f"qdii_nav_{symbol}.csv"
+
+
+def fetch_eastmoney_qdii_nav_records(symbol: str) -> pd.DataFrame:
+    url = "https://api.fund.eastmoney.com/f10/lsjz"
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": f"https://fundf10.eastmoney.com/jjjz_{symbol}.html",
+    }
+    base_params = {
+        "fundCode": symbol,
+        "pageSize": "20",
+        "startDate": "2000-01-01",
+        "endDate": "2050-01-01",
+    }
+
+    def request_page(page_index: int) -> dict[str, object]:
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                params = {**base_params, "pageIndex": str(page_index), "_": round(time.time() * 1000)}
+                response = requests.get(url, params=params, headers=headers, timeout=20)
+                response.raise_for_status()
+                payload = response.json()
+                if payload.get("ErrCode") not in (0, "0", None):
+                    raise RuntimeError(f"Eastmoney returned ErrCode={payload.get('ErrCode')}: {payload.get('ErrMsg')}")
+                return payload
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+        raise RuntimeError(f"Eastmoney nav page {page_index} failed for {symbol}: {last_error}") from last_error
+
+    first_payload = request_page(1)
+    total_count = int(first_payload.get("TotalCount") or 0)
+    page_size = int(first_payload.get("PageSize") or 20)
+    total_pages = max(1, (total_count + page_size - 1) // page_size)
+    records: list[dict[str, object]] = []
+
+    for page_index in range(1, total_pages + 1):
+        payload = first_payload if page_index == 1 else request_page(page_index)
+        items = ((payload.get("Data") or {}).get("LSJZList") or [])  # type: ignore[union-attr]
+        for item in items:
+            records.append({"date": item.get("FSRQ"), "close": item.get("DWJZ")})
+
+    if not records:
+        raise RuntimeError(f"Eastmoney nav API returned no rows for {symbol}")
+    return pd.DataFrame(records, columns=["date", "close"])
+
+
+def fetch_qdii_nav_series(symbol: str) -> pd.Series:
+    cache_path = qdii_nav_cache_path(symbol)
+    fetch_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            fresh = fetch_eastmoney_qdii_nav_records(symbol)
+            fresh_series = price_records_to_series(fresh)
+            if fresh_series.empty:
+                raise RuntimeError(f"Eastmoney nav API returned no valid nav rows for {symbol}")
+            save_price_cache(
+                cache_path,
+                pd.DataFrame({"date": fresh_series.index.strftime("%Y-%m-%d"), "close": fresh_series.values}),
+            )
+            fetch_error = None
+            break
+        except Exception as exc:
+            fetch_error = exc
+            if attempt == 0:
+                time.sleep(2)
+
+    cached_series = price_records_to_series(load_price_cache(cache_path))
+    if cached_series.empty:
+        if fetch_error is not None:
+            raise RuntimeError(f"QDII nav cache for {symbol} is empty and refresh failed: {fetch_error}") from fetch_error
+        raise RuntimeError(f"QDII nav cache for {symbol} is empty")
+    return cached_series
+
+
+def fetch_qdii_spot_rows(symbols: set[str]) -> dict[str, pd.Series]:
+    data = ak.fund_etf_spot_em()
+    rows: dict[str, pd.Series] = {}
+    for symbol in symbols:
+        matched = data[data["代码"].astype(str) == symbol]
+        if not matched.empty:
+            rows[symbol] = matched.iloc[0]
+    return rows
+
+
+def fetch_qdii_asset(
+    symbol: str,
+    name: str,
+    spot_rows: dict[str, pd.Series],
+) -> AssetResult:
+    price_series = fetch_cn_etf_daily(symbol)
+    result = asset_from_series(name, price_series, "元", "新浪行情/东方财富")
+    spot = spot_rows.get(symbol)
+    if spot is None:
+        result.note = "QDII现货溢价率抓取失败：东方财富现货列表未返回该基金。"
+        return result
+
+    discount_rate = pd.to_numeric(pd.Series([spot.get("基金折价率")]), errors="coerce").iloc[0]
+    if pd.isna(discount_rate):
+        result.note = "QDII现货溢价率抓取失败：基金折价率字段为空。"
+        return result
+
+    premium_rate = -float(discount_rate)
+    data_date = pd.to_datetime(spot.get("数据日期") or result.date).strftime("%Y-%m-%d")
+    cache_path = qdii_premium_cache_path(symbol)
+
+    try:
+        nav_series = fetch_qdii_nav_series(symbol)
+        aligned = pd.concat([price_series.rename("price"), nav_series.rename("nav")], axis=1, join="inner").dropna()
+        if aligned.empty:
+            raise RuntimeError(f"price/nav history has no overlapping dates for {symbol}")
+        historical = pd.DataFrame(
+            {
+                "date": aligned.index.strftime("%Y-%m-%d"),
+                "close": (aligned["price"] / aligned["nav"] - 1) * 100,
+            }
+        )
+        note_suffix = "历史溢价率用历史收盘价/单位净值-1回填；当天溢价率用东方财富现货折价率反向换算。"
+    except Exception as exc:
+        historical = load_price_cache(cache_path)
+        note_suffix = f"历史溢价率回填失败，改用本地每日缓存；失败原因：{exc}"
+
+    fresh = pd.DataFrame([{"date": data_date, "close": premium_rate}], columns=["date", "close"])
+    combined = pd.concat([historical, fresh], ignore_index=True)
+    save_price_cache(cache_path, combined)
+    cached = load_price_cache(cache_path)
+    premium_series = pd.Series(pd.to_numeric(cached["close"], errors="coerce").values, index=pd.to_datetime(cached["date"]))
+    premium_series = normalize_series(premium_series)
+    result.extra_label = "溢价率"
+    result.extra_value = float(premium_series.loc[premium_series.index.max()]) if not premium_series.empty else premium_rate
+    result.extra_changes = historical_values_for(premium_series)
+    result.note = f"QDII{note_suffix}"
+    return result
+
+
+def fetch_usdcny_rate() -> float:
+    response = requests.get(
+        "https://hq.sinajs.cn/list=USDCNY",
+        timeout=20,
+        headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"},
+    )
+    response.raise_for_status()
+    if '"' not in response.text:
+        raise RuntimeError("Sina USDCNY response missing quote payload")
+    payload = response.text.split('"', 2)[1]
+    parts = payload.split(",")
+    for index in (3, 2, 1, 5):
+        try:
+            rate = float(parts[index])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if rate > 0:
+            return rate
+    raise RuntimeError(f"Could not parse USDCNY from Sina response: {response.text[:200]}")
+
+
+def fetch_smm_new_energy_product(config: dict[str, object]) -> tuple[pd.Series, str, str]:
+    product_id = str(config["product_id"])
+    fallback_unit = str(config["fallback_unit"])
+    price_field = str(config.get("price_field") or "average")
+    convert_usd_to_cny = bool(config.get("convert_usd_to_cny"))
+    cache_path = smm_product_cache_path(product_id)
+    try:
+        response = requests.get(SMM_NEW_ENERGY_URL, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        script = soup.find("script", id="__NEXT_DATA__")
+        if not script or not script.string:
+            raise RuntimeError("SMM new energy page did not include __NEXT_DATA__")
+
+        page_props = json.loads(script.string)["props"]["pageProps"]
+        product = None
+        for table in page_props.get("tableData", []):
+            for row in table.get("products", []):
+                if row.get("product_id") == product_id:
+                    product = row
+                    break
+            if product:
+                break
+
+        if not product:
+            raise RuntimeError(f"SMM product {product_id} not found")
+
+        raw_value = product.get(price_field)
+        if raw_value is None:
+            raise RuntimeError(f"SMM product {product_id} missing price field {price_field}")
+        value = float(raw_value)
+        unit = str(product.get("unit") or fallback_unit)
+        note_parts = [f"SMM产品ID {product_id}", f"取区间低值字段 {price_field}"]
+        if convert_usd_to_cny:
+            rate = fetch_usdcny_rate()
+            value = value * rate
+            unit = "元/吨"
+            note_parts.append(f"按新浪 USDCNY={rate:.4f} 换算人民币")
+
+        fresh = pd.DataFrame(
+            [{"date": product.get("renew_date"), "close": value}],
+            columns=["date", "close"],
+        )
+        combined = pd.concat([load_price_cache(cache_path), fresh], ignore_index=True)
+        save_price_cache(cache_path, combined)
+        note_parts.append("历史涨跌幅依赖本地每日缓存，首次运行时历史周期会显示为 N/A。")
+        note = "；".join(note_parts)
+    except Exception as exc:
+        cached = load_price_cache(cache_path)
+        if cached.empty:
+            raise
+        unit = fallback_unit
+        note = f"SMM产品ID {product_id}；SMM抓取失败，使用本地缓存；失败原因：{exc}"
+
+    cached = load_price_cache(cache_path)
+    series = pd.Series(pd.to_numeric(cached["close"], errors="coerce").values, index=pd.to_datetime(cached["date"]))
+    return normalize_series(series), unit, note
+
+
+def safe_fetch(name: str, unit: str, source: str, fetcher: Callable[[], pd.Series], note: str = "") -> AssetResult:
+    try:
+        return asset_from_series(name, fetcher(), unit=unit, source=source, note=note)
+    except Exception as exc:
+        return AssetResult(
+            name=name,
+            date="N/A",
+            price=None,
+            unit=unit,
+            source=source,
+            changes={label: None for label, _ in PERIODS},
+            note=f"抓取失败：{exc}",
+        )
+
+
+def collect_assets() -> list[AssetResult]:
+    results = [
+        safe_fetch("QQQ", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("QQQ")),
+        safe_fetch("QQQM", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("QQQM")),
+        safe_fetch("标普500ETF SPY", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("SPY")),
+        safe_fetch("标普500ETF VOO", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("VOO")),
+        safe_fetch("英伟达 NVDA", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("NVDA")),
+        safe_fetch("苹果 AAPL", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("AAPL")),
+        safe_fetch("谷歌 GOOGL", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("GOOGL")),
+        safe_fetch("SpaceX SPCX", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("SPCX")),
+        safe_fetch("黄金现货 Au99.99", "元/克", "上海黄金交易所/akshare", lambda: fetch_sge_spot_history("Au99.99")),
+        safe_fetch("伦敦金现 AUUSDO", "USD/oz", "新浪外盘 XAU/akshare", lambda: fetch_foreign_futures_daily("XAU")),
+        safe_fetch("碳酸锂期货主连 LC0", "元/吨", "新浪期货/akshare", fetch_lithium_futures_main),
+    ]
+
+    try:
+        qdii_spot_rows = fetch_qdii_spot_rows({"513500", "159941"})
+    except Exception as exc:
+        qdii_spot_rows = {}
+        qdii_spot_error = str(exc)
+    else:
+        qdii_spot_error = ""
+
+    for symbol, name in [("513500", "标普500ETF博时 513500"), ("159941", "纳指ETF广发 159941")]:
+        try:
+            qdii_result = fetch_qdii_asset(symbol, name, qdii_spot_rows)
+            if qdii_spot_error and not qdii_result.note:
+                qdii_result.note = f"QDII现货溢价率抓取失败：{qdii_spot_error}"
+            results.append(qdii_result)
+        except Exception as exc:
+            results.append(
+                AssetResult(
+                    name=name,
+                    date="N/A",
+                    price=None,
+                    unit="元",
+                    source="新浪行情/东方财富",
+                    changes={label: None for label, _ in PERIODS},
+                    note=f"抓取失败：{exc}",
+                )
+            )
+
+    try:
+        smm_series, smm_note = fetch_smm_battery_lithium_carbonate()
+        results.append(asset_from_series("SMM电池级碳酸锂现货", smm_series, "元/吨", "SMM", smm_note))
+    except Exception as exc:
+        results.append(
+            AssetResult(
+                name="SMM电池级碳酸锂现货",
+                date="N/A",
+                price=None,
+                unit="元/吨",
+                source="SMM",
+                changes={label: None for label, _ in PERIODS},
+                note=f"抓取失败：{exc}",
+            )
+        )
+
+    for config in SMM_NEW_ENERGY_PRODUCTS:
+        product_name = str(config["name"])
+        try:
+            series, unit, note = fetch_smm_new_energy_product(config)
+            results.append(asset_from_series(product_name, series, unit, "SMM", note))
+        except Exception as exc:
+            results.append(
+                AssetResult(
+                    name=product_name,
+                    date="N/A",
+                    price=None,
+                    unit="",
+                    source="SMM",
+                    changes={label: None for label, _ in PERIODS},
+                    note=f"抓取失败：{exc}",
+                )
+            )
+
+    return results
+
+
+def render_report(results: list[AssetResult]) -> str:
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z")
+    headers = ["标的", "日期", "最新价", "附加指标", *[label for label, _ in PERIODS], "来源"]
+    lines = [
+        "# 每日市场价格报告",
+        "",
+        f"生成时间：{generated_at}",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+
+    for result in results:
+        row = [
+            result.name,
+            result.date,
+            f"{format_price(result.price)} {result.unit}" if result.price is not None else "N/A",
+            f"{result.extra_label} {format_change(result.extra_value)}" if result.extra_label else "",
+            *[format_change(result.changes.get(label)) for label, _ in PERIODS],
+            result.source,
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+
+    notes = [result for result in results if result.note]
+    if notes:
+        lines.extend(["", "## 备注"])
+        for result in notes:
+            lines.append(f"- {result.name}：{result.note}")
+
+    lines.extend(
+        [
+            "",
+            "说明：涨跌幅按最新可得交易/报价日，对比目标日期之前最近一个可得价格计算。",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def render_feishu_card(results: list[AssetResult]) -> dict[str, object]:
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    groups = [
+        ("美股", lambda item: item.name in US_STOCK_NAMES),
+        ("中国QDII", lambda item: item.name in QDII_NAMES),
+        ("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
+        ("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
+    ]
+
+    elements: list[dict[str, object]] = [
+        {
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": f"生成时间：{generated_at}\n说明：涨跌幅按最新可得交易/报价日，对比目标日期之前最近一个可得价格计算。",
+            },
+        },
+        {"tag": "hr"},
+    ]
+
+    for group_name, predicate in groups:
+        group_items = [item for item in results if predicate(item)]
+        if not group_items:
+            continue
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**{group_name}**"}})
+        for item in group_items:
+            price = f"{format_price(item.price)} {item.unit}" if item.price is not None else "N/A"
+            price_color = card_color_for_change(item.changes.get("1日"))
+            if price_color:
+                price = f"<font color='{price_color}'>{price}</font>"
+            extra = ""
+            if item.extra_label:
+                extra = f"\n{item.extra_label} {format_card_change(item.extra_value)}"
+            content = (
+                f"**{item.name}**\n"
+                f"{price} ｜ {item.date}{extra}\n"
+                f"1日 {format_card_change(item.changes.get('1日'))}   "
+                f"7日 {format_card_change(item.changes.get('7日'))}   "
+                f"30日 {format_card_change(item.changes.get('30日'))}   "
+                f"3月 {format_card_change(item.changes.get('3个月'))}   "
+                f"6月 {format_card_change(item.changes.get('半年'))}   "
+                f"1年 {format_card_change(item.changes.get('1年'))}"
+            )
+            if item.extra_label:
+                content += (
+                    f"\n溢1日 {format_card_change(item.extra_changes.get('1日'))}   "
+                    f"溢7日 {format_card_change(item.extra_changes.get('7日'))}   "
+                    f"溢30日 {format_card_change(item.extra_changes.get('30日'))}   "
+                    f"溢3月 {format_card_change(item.extra_changes.get('3个月'))}   "
+                    f"溢6月 {format_card_change(item.extra_changes.get('半年'))}   "
+                    f"溢1年 {format_card_change(item.extra_changes.get('1年'))}"
+                )
+            elements.append({"tag": "div", "text": {"tag": "lark_md", "content": content}})
+        elements.append({"tag": "hr"})
+
+    notes = [item for item in results if item.note]
+    if notes:
+        note_lines = "\n".join(f"- {item.name}：{item.note}" for item in notes[:5])
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**备注**\n{note_lines}"}})
+
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": "每日市场价格报告"},
+        },
+        "elements": elements,
+    }
+
+
+def load_report_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        "/System/Library/Fonts/STHeiti Medium.ttc" if bold else "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> int:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return bbox[2] - bbox[0]
+
+
+def fit_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+    suffix: str = "...",
+) -> str:
+    if text_width(draw, text, font) <= max_width:
+        return text
+    candidate = text
+    while candidate and text_width(draw, candidate + suffix, font) > max_width:
+        candidate = candidate[:-1]
+    return candidate + suffix if candidate else suffix
+
+
+def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
+    width = 1080
+    margin = 48
+    header_height = 170
+    group_gap = 34
+    card_gap = 18
+    base_card_height = 136
+    extra_card_height = 210
+    footer_height = 110
+    groups = [
+        ("美股", lambda item: item.name in US_STOCK_NAMES),
+        ("中国QDII", lambda item: item.name in QDII_NAMES),
+        ("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
+        ("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
+    ]
+    visible_groups = [(name, [item for item in results if predicate(item)]) for name, predicate in groups]
+    visible_groups = [(name, items) for name, items in visible_groups if items]
+    height = (
+        header_height
+        + footer_height
+        + sum(
+            group_gap
+            + sum(extra_card_height if item.extra_label else base_card_height for item in items)
+            + max(0, len(items) - 1) * card_gap
+            for _, items in visible_groups
+        )
+        + 150
+    )
+
+    colors = {
+        "header": (21, 61, 101),
+        "bg": (246, 248, 250),
+        "card": (255, 255, 255),
+        "border": (222, 226, 230),
+        "text": (17, 24, 39),
+        "muted": (107, 114, 128),
+        "red": (220, 38, 38),
+        "green": (5, 150, 105),
+        "pill_border": (229, 231, 235),
+    }
+    fonts = {
+        "title": load_report_font(40, bold=True),
+        "time": load_report_font(22),
+        "legend": load_report_font(20, bold=True),
+        "group": load_report_font(28, bold=True),
+        "name": load_report_font(25, bold=True),
+        "date": load_report_font(21),
+        "price": load_report_font(31),
+        "pill": load_report_font(18),
+        "footer": load_report_font(20),
+    }
+
+    image = Image.new("RGB", (width, height), colors["bg"])
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, width, header_height), fill=colors["header"])
+    draw.text((margin, 44), "每日市场价格报告", font=fonts["title"], fill=(255, 255, 255))
+    draw.text((margin, 106), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), font=fonts["time"], fill=(226, 232, 240))
+    draw.text((780, 109), "红涨 · 绿跌", font=fonts["legend"], fill=(226, 232, 240))
+
+    y = header_height + 30
+    for group_name, items in visible_groups:
+        draw.text((margin, y), group_name, font=fonts["group"], fill=colors["text"])
+        y += group_gap + 4
+        for item in items:
+            card_height = extra_card_height if item.extra_label else base_card_height
+            x0 = margin
+            y0 = y
+            x1 = width - margin
+            y1 = y + card_height
+            draw.rounded_rectangle((x0, y0, x1, y1), radius=18, fill=colors["card"], outline=colors["border"], width=1)
+
+            name = fit_text(draw, item.name, fonts["name"], 700)
+            draw.text((x0 + 26, y0 + 18), name, font=fonts["name"], fill=colors["text"])
+            draw.text((x1 - 190, y0 + 24), item.date, font=fonts["date"], fill=colors["muted"])
+
+            price = f"{format_price(item.price)} {item.unit}" if item.price is not None else "N/A"
+            draw.text(
+                (x0 + 26, y0 + 58),
+                price,
+                font=fonts["price"],
+                fill=image_color_for_change(item.changes.get("1日")),
+            )
+            if item.extra_label:
+                extra_text = f"当前{item.extra_label} {format_change(item.extra_value)}"
+                extra_w = text_width(draw, extra_text, fonts["pill"]) + 24
+                draw.rounded_rectangle(
+                    (x1 - extra_w - 26, y0 + 60, x1 - 26, y0 + 92),
+                    radius=16,
+                    fill=(255, 247, 237),
+                    outline=(253, 186, 116),
+                    width=1,
+                )
+                draw.text(
+                    (x1 - extra_w - 14, y0 + 65),
+                    extra_text,
+                    font=fonts["pill"],
+                    fill=image_color_for_change(item.extra_value),
+                )
+
+            pill_x = x0 + 26
+            pill_y = y0 + 96 if item.extra_label else y0 + 102
+            if item.extra_label:
+                draw.line((x0 + 24, y0 + 102, x1 - 24, y0 + 102), fill=colors["pill_border"], width=1)
+                draw.text((x0 + 26, pill_y - 3), "价格涨跌幅", font=fonts["pill"], fill=colors["muted"])
+                pill_x = x0 + 140
+            for display_label, change_key in IMAGE_PERIODS:
+                value = item.changes.get(change_key)
+                text = f"{display_label}{format_change(value)}"
+                pill_w = text_width(draw, text, fonts["pill"]) + 18
+                draw.rounded_rectangle(
+                    (pill_x, pill_y - 6, pill_x + pill_w, pill_y + 26),
+                    radius=16,
+                    fill=(255, 255, 255),
+                    outline=colors["pill_border"],
+                    width=1,
+                )
+                draw.text((pill_x + 9, pill_y - 3), text, font=fonts["pill"], fill=image_color_for_change(value))
+                pill_x += pill_w + 8
+
+            if item.extra_label:
+                pill_x = x0 + 140
+                pill_y = y0 + 146
+                draw.text((x0 + 26, pill_y - 3), "历史溢价率", font=fonts["pill"], fill=colors["muted"])
+                for display_label, change_key in IMAGE_PERIODS:
+                    value = item.extra_changes.get(change_key)
+                    text = f"{display_label}{format_change(value)}"
+                    pill_w = text_width(draw, text, fonts["pill"]) + 18
+                    draw.rounded_rectangle(
+                        (pill_x, pill_y - 6, pill_x + pill_w, pill_y + 26),
+                        radius=16,
+                        fill=(255, 255, 255),
+                        outline=colors["pill_border"],
+                        width=1,
+                    )
+                    draw.text((pill_x + 9, pill_y - 3), text, font=fonts["pill"], fill=image_color_for_change(value))
+                    pill_x += pill_w + 8
+
+            y += card_height + card_gap
+        y += 16
+
+    footer = "数据源：akshare / SMM / 新浪行情 / 东方财富；SMM与QDII溢价率历史随本地缓存逐日补齐"
+    draw.text((margin, height - 62), footer, font=fonts["footer"], fill=colors["muted"])
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(output_path, "PNG", optimize=True)
+    return output_path
+
+
+def post_webhooks(report: str) -> None:
+    feishu_url = os.environ.get("FEISHU_BOT_WEBHOOK_URL")
+    if feishu_url:
+        requests.post(
+            feishu_url,
+            json={"msg_type": "text", "content": {"text": report[:3500]}},
+            timeout=20,
+        ).raise_for_status()
+
+    slack_url = os.environ.get("SLACK_WEBHOOK_URL")
+    if slack_url:
+        requests.post(slack_url, json={"text": report[:3500]}, timeout=20).raise_for_status()
+
+
+def send_feishu(report: str, report_date: str, results: list[AssetResult]) -> None:
+    user_id = os.environ.get("FEISHU_REPORT_USER_ID")
+    chat_id = os.environ.get("FEISHU_REPORT_CHAT_ID")
+    send_as = os.environ.get("FEISHU_REPORT_SEND_AS", "bot")
+    if not user_id and not chat_id:
+        return
+
+    lark_cli = shutil.which("lark-cli") or "/usr/local/bin/lark-cli"
+    target_flag = "--chat-id" if chat_id else "--user-id"
+    target_value = chat_id or user_id
+    message_format = os.environ.get("FEISHU_REPORT_FORMAT", "card")
+    if message_format == "markdown":
+        content_flag = "--markdown"
+        content_value = report[:3500]
+        command_cwd = None
+    elif message_format == "image":
+        image_path = render_report_image(results, REPORTS_DIR / f"{report_date}.png")
+        content_flag = "--image"
+        content_value = f"./{image_path.name}"
+        command_cwd = REPORTS_DIR
+    else:
+        content_flag = "--content"
+        content_value = json.dumps(render_feishu_card(results), ensure_ascii=False)
+        command_cwd = None
+
+    stable_source = "\n".join(line for line in report.splitlines() if not line.startswith("生成时间："))
+    style_version = IMAGE_STYLE_VERSION if message_format == "image" else CARD_STYLE_VERSION
+    stable_message = f"{message_format}\n{style_version}\n{stable_source}"
+    report_hash = hashlib.sha256(stable_message.encode("utf-8")).hexdigest()[:10]
+    idempotency_key = f"market-report-{report_date}-{report_hash}"
+    command = [
+        lark_cli,
+        "im",
+        "+messages-send",
+        "--as",
+        send_as,
+        target_flag,
+        target_value,
+        content_flag,
+        content_value,
+        "--idempotency-key",
+        idempotency_key,
+        "--json",
+    ]
+    if message_format not in {"markdown", "image"}:
+        command.extend(["--msg-type", "interactive"])
+
+    subprocess.run(command, check=True, cwd=command_cwd)
+
+
+def main() -> int:
+    ensure_dirs()
+    results = collect_assets()
+    report = render_report(results)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    report_path = REPORTS_DIR / f"{today}.md"
+    latest_path = REPORTS_DIR / "latest.md"
+    report_path.write_text(report, encoding="utf-8")
+    latest_path.write_text(report, encoding="utf-8")
+
+    post_webhooks(report)
+    send_feishu(report, today, results)
+    print(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

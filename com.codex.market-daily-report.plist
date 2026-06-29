@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.codex.market-daily-report</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/karl/.codex/market_daily_report/run_daily_report.sh</string>
+  </array>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>10</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/Users/karl/.codex/market_daily_report/logs/launchd.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/karl/.codex/market_daily_report/logs/launchd.err.log</string>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/karl/.codex/market_daily_report</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/karl</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>FEISHU_REPORT_SEND_AS</key>
+    <string>bot</string>
+    <key>FEISHU_REPORT_FORMAT</key>
+    <string>image</string>
+    <key>FEISHU_REPORT_USER_ID</key>
+    <string>ou_460eb2407e38fa5e6de52d8fbc666061</string>
+  </dict>
+</dict>
+</plist>
