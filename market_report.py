@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -90,7 +91,10 @@ US_MARKET_CAP_SYMBOLS = {
     "SPCX": "SPCX",
 }
 US_MARKET_PREFIXES = ("105", "106", "107")
-QDII_ASSETS: list[tuple[str, str]] = [
+GOLD_FUND_ASSETS: list[tuple[str, str]] = [
+    ("000216", "华安黄金ETF联接A 000216"),
+]
+QDII_ETF_ASSETS: list[tuple[str, str]] = [
     ("513110", "纳指ETF华泰柏瑞 513110"),
     ("159696", "纳指ETF易方达 159696"),
     ("159501", "纳指ETF嘉实 159501"),
@@ -103,10 +107,17 @@ QDII_ASSETS: list[tuple[str, str]] = [
     ("513500", "标普500ETF博时 513500"),
     ("513650", "标普500ETF南方 513650"),
 ]
+QDII_OPEN_FUND_ASSETS: list[tuple[str, str]] = [
+    ("013402", "华夏恒生科技ETF发起式联接(QDII)A 013402"),
+    ("024247", "工银港股红利ETF联接A 024247"),
+]
+QDII_ASSETS = QDII_ETF_ASSETS + QDII_OPEN_FUND_ASSETS
 QDII_NAMES = {name for _, name in QDII_ASSETS}
 QDII_SYMBOLS = {symbol for symbol, _ in QDII_ASSETS}
+QDII_ETF_SYMBOLS = {symbol for symbol, _ in QDII_ETF_ASSETS}
 QDII_SP500_SYMBOLS = {"159655", "159612", "513500", "513650"}
-QDII_NASDAQ_SYMBOLS = QDII_SYMBOLS - QDII_SP500_SYMBOLS
+QDII_HK_SYMBOLS = {symbol for symbol, _ in QDII_OPEN_FUND_ASSETS}
+QDII_NASDAQ_SYMBOLS = QDII_ETF_SYMBOLS - QDII_SP500_SYMBOLS
 
 PERIODS: list[tuple[str, relativedelta]] = [
     ("1日", relativedelta(days=1)),
@@ -472,8 +483,21 @@ def qdii_nav_cache_path(symbol: str) -> Path:
     return DATA_DIR / f"qdii_nav_{symbol}.csv"
 
 
+def fund_nav_cache_path(symbol: str) -> Path:
+    return DATA_DIR / f"fund_nav_{symbol}.csv"
+
+
 def format_qdii_name(symbol: str, name: object) -> str:
     text = str(name or "").strip()
+    if not text:
+        return symbol
+    if symbol in text:
+        return text
+    return f"{text} {symbol}"
+
+
+def format_fund_name(symbol: str, name: object) -> str:
+    text = re.sub(r"\s+", " ", str(name or "").replace("\u3000", " ")).strip()
     if not text:
         return symbol
     if symbol in text:
@@ -518,6 +542,10 @@ def is_qdii_nasdaq_result(item: AssetResult) -> bool:
     return any(symbol in item.name for symbol in QDII_NASDAQ_SYMBOLS)
 
 
+def is_qdii_hk_result(item: AssetResult) -> bool:
+    return any(symbol in item.name for symbol in QDII_HK_SYMBOLS)
+
+
 def report_group_definitions() -> list[ReportGroup]:
     return [
         ReportGroup(
@@ -535,6 +563,7 @@ def report_group_definitions() -> list[ReportGroup]:
             (
                 ReportSubsection("标普", is_qdii_sp500_result),
                 ReportSubsection("纳指", is_qdii_nasdaq_result),
+                ReportSubsection("港股", is_qdii_hk_result),
             ),
         ),
         ReportGroup("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
@@ -627,8 +656,7 @@ def fetch_eastmoney_qdii_nav_records(
     return pd.DataFrame(records, columns=["date", "close"])
 
 
-def fetch_qdii_nav_series(symbol: str) -> pd.Series:
-    cache_path = qdii_nav_cache_path(symbol)
+def fetch_cached_eastmoney_nav_series(symbol: str, cache_path: Path, cache_label: str) -> pd.Series:
     cached_records = load_price_cache(cache_path)
     cached_series = price_records_to_series(cached_records)
     start_date = "2000-01-01"
@@ -666,9 +694,72 @@ def fetch_qdii_nav_series(symbol: str) -> pd.Series:
     cached_series = price_records_to_series(load_price_cache(cache_path))
     if cached_series.empty:
         if fetch_error is not None:
-            raise RuntimeError(f"QDII nav cache for {symbol} is empty and refresh failed: {fetch_error}") from fetch_error
-        raise RuntimeError(f"QDII nav cache for {symbol} is empty")
+            raise RuntimeError(f"{cache_label} cache for {symbol} is empty and refresh failed: {fetch_error}") from fetch_error
+        raise RuntimeError(f"{cache_label} cache for {symbol} is empty")
     return cached_series
+
+
+def fetch_qdii_nav_series(symbol: str) -> pd.Series:
+    return fetch_cached_eastmoney_nav_series(symbol, qdii_nav_cache_path(symbol), "QDII nav")
+
+
+def fetch_open_fund_nav_series(symbol: str) -> pd.Series:
+    return fetch_cached_eastmoney_nav_series(symbol, fund_nav_cache_path(symbol), "fund nav")
+
+
+def fetch_open_fund_metadata(symbol: str, fallback_name: str) -> tuple[str, float | None]:
+    response = requests.get(
+        f"https://fund.eastmoney.com/{symbol}.html",
+        timeout=20,
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://fund.eastmoney.com/"},
+    )
+    response.raise_for_status()
+    if response.apparent_encoding:
+        response.encoding = response.apparent_encoding
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    page_text = soup.get_text("\n", strip=True)
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+
+    name = fallback_name
+    name_match = re.search(r"基金名称\s*[：:]\s*([^\n]+)", page_text)
+    if name_match:
+        name = name_match.group(1)
+    else:
+        title_match = re.search(rf"(.+?)\({re.escape(symbol)}\)", title)
+        if title_match:
+            name = title_match.group(1)
+
+    market_cap = None
+    scale_match = re.search(r"规模\s*[：:]\s*([0-9,.]+)\s*亿元", page_text)
+    if scale_match:
+        market_cap = float(scale_match.group(1).replace(",", "")) * 100_000_000
+
+    return format_fund_name(symbol, name), market_cap
+
+
+def fetch_open_fund_asset(symbol: str, name: str) -> AssetResult:
+    display_name = format_fund_name(symbol, name)
+    market_cap = None
+    metadata_note = ""
+    try:
+        display_name, market_cap = fetch_open_fund_metadata(symbol, name)
+    except Exception as exc:
+        metadata_note = f"基金名称/规模抓取失败：{exc}"
+
+    series = fetch_open_fund_nav_series(symbol)
+    note = "开放式基金单位净值来自东方财富基金净值；基金规模来自天天基金页面。"
+    if metadata_note:
+        note = f"{note}{metadata_note}"
+    return asset_from_series(
+        display_name,
+        series,
+        "元",
+        "东方财富基金净值",
+        note,
+        market_cap=market_cap,
+        market_cap_currency="CNY",
+    )
 
 
 def fetch_qdii_spot_rows(symbols: set[str]) -> dict[str, pd.Series]:
@@ -925,15 +1016,32 @@ def collect_assets() -> list[AssetResult]:
         safe_fetch("碳酸锂期货主连 LC0", "元/吨", "新浪期货/akshare", fetch_lithium_futures_main),
     ]
 
+    for symbol, name in GOLD_FUND_ASSETS:
+        try:
+            results.append(fetch_open_fund_asset(symbol, name))
+        except Exception as exc:
+            results.append(
+                AssetResult(
+                    name=name,
+                    date="N/A",
+                    price=None,
+                    unit="元",
+                    source="东方财富基金净值",
+                    changes={label: None for label, _ in PERIODS},
+                    note=f"抓取失败：{exc}",
+                    market_cap_currency="CNY",
+                )
+            )
+
     try:
-        qdii_spot_rows = fetch_qdii_spot_rows({symbol for symbol, _ in QDII_ASSETS})
+        qdii_spot_rows = fetch_qdii_spot_rows({symbol for symbol, _ in QDII_ETF_ASSETS})
     except Exception as exc:
         qdii_spot_rows = {}
         qdii_spot_error = str(exc)
     else:
         qdii_spot_error = ""
 
-    for symbol, name in QDII_ASSETS:
+    for symbol, name in QDII_ETF_ASSETS:
         try:
             qdii_result = fetch_qdii_asset(symbol, name, qdii_spot_rows)
             if qdii_spot_error and not qdii_result.note:
@@ -947,6 +1055,23 @@ def collect_assets() -> list[AssetResult]:
                     price=None,
                     unit="元",
                     source="新浪行情/东方财富",
+                    changes={label: None for label, _ in PERIODS},
+                    note=f"抓取失败：{exc}",
+                    market_cap_currency="CNY",
+                )
+            )
+
+    for symbol, name in QDII_OPEN_FUND_ASSETS:
+        try:
+            results.append(fetch_open_fund_asset(symbol, name))
+        except Exception as exc:
+            results.append(
+                AssetResult(
+                    name=name,
+                    date="N/A",
+                    price=None,
+                    unit="元",
+                    source="东方财富基金净值",
                     changes={label: None for label, _ in PERIODS},
                     note=f"抓取失败：{exc}",
                     market_cap_currency="CNY",

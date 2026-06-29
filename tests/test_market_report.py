@@ -30,6 +30,20 @@ class FakeResponse:
         return self.json_data
 
 
+class EncodedHtmlResponse:
+    def __init__(self, html: str, encoding: str = "ISO-8859-1", apparent_encoding: str = "UTF-8-SIG") -> None:
+        self.content = html.encode("utf-8-sig")
+        self.encoding = encoding
+        self.apparent_encoding = apparent_encoding
+
+    @property
+    def text(self) -> str:
+        return self.content.decode(self.encoding)
+
+    def raise_for_status(self) -> None:
+        return None
+
+
 def smm_page_with_products(products: list[dict[str, object]]) -> str:
     payload = {
         "props": {
@@ -78,6 +92,8 @@ class MarketReportTests(unittest.TestCase):
             "159612",
             "513500",
             "513650",
+            "013402",
+            "024247",
         }
         configured_symbols = {symbol for symbol, _ in market_report.QDII_ASSETS}
 
@@ -85,6 +101,20 @@ class MarketReportTests(unittest.TestCase):
         for symbol, name in market_report.QDII_ASSETS:
             self.assertIn(symbol, name)
             self.assertIn(name, market_report.QDII_NAMES)
+
+    def test_gold_fund_config_includes_requested_fund(self) -> None:
+        configured_symbols = {symbol for symbol, _ in market_report.GOLD_FUND_ASSETS}
+
+        self.assertIn("000216", configured_symbols)
+        for symbol, name in market_report.GOLD_FUND_ASSETS:
+            self.assertIn(symbol, name)
+
+    def test_qdii_config_includes_requested_hk_funds(self) -> None:
+        requested_symbols = {"013402", "024247"}
+        configured_symbols = {symbol for symbol, _ in market_report.QDII_OPEN_FUND_ASSETS}
+
+        self.assertTrue(requested_symbols.issubset(configured_symbols))
+        self.assertTrue(requested_symbols.issubset(market_report.QDII_HK_SYMBOLS))
 
     def test_format_market_cap_uses_yi_units(self) -> None:
         self.assertEqual(market_report.format_market_cap(12_345_000_000, "CNY"), "123.45亿元")
@@ -227,7 +257,7 @@ class MarketReportTests(unittest.TestCase):
             ["标普500ETF SPY", "标普500ETF VOO", "QQQM", "QQQ", "英伟达 NVDA", "苹果 AAPL"],
         )
 
-    def test_ordered_results_groups_qdii_by_sp500_then_nasdaq(self) -> None:
+    def test_ordered_results_groups_qdii_by_sp500_then_nasdaq_then_hk(self) -> None:
         items = [
             market_report.AssetResult(
                 name="纳指ETF广发 159941",
@@ -260,6 +290,16 @@ class MarketReportTests(unittest.TestCase):
                 market_cap_currency="CNY",
             ),
             market_report.AssetResult(
+                name="华夏恒生科技ETF发起式联接(QDII)A 013402",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=500,
+                market_cap_currency="CNY",
+            ),
+            market_report.AssetResult(
                 name="标普500ETF博时 513500",
                 date="2026-06-18",
                 price=1,
@@ -275,7 +315,13 @@ class MarketReportTests(unittest.TestCase):
 
         self.assertEqual(
             [item.name for item in ordered],
-            ["标普500ETF博时 513500", "标普500ETF南方 513650", "纳指ETF国泰 513100", "纳指ETF广发 159941"],
+            [
+                "标普500ETF博时 513500",
+                "标普500ETF南方 513650",
+                "纳指ETF国泰 513100",
+                "纳指ETF广发 159941",
+                "华夏恒生科技ETF发起式联接(QDII)A 013402",
+            ],
         )
 
     def test_collect_assets_fetches_all_configured_qdii_symbols(self) -> None:
@@ -298,7 +344,9 @@ class MarketReportTests(unittest.TestCase):
             )
 
         with (
-            patch.object(market_report, "QDII_ASSETS", qdii_assets),
+            patch.object(market_report, "QDII_ETF_ASSETS", qdii_assets),
+            patch.object(market_report, "QDII_OPEN_FUND_ASSETS", [], create=True),
+            patch.object(market_report, "GOLD_FUND_ASSETS", [], create=True),
             patch.object(market_report, "fetch_us_stock_daily", return_value=pd.Series(dtype=float)),
             patch.object(market_report, "fetch_sge_spot_history", return_value=pd.Series(dtype=float)),
             patch.object(market_report, "fetch_foreign_futures_daily", return_value=pd.Series(dtype=float)),
@@ -314,6 +362,81 @@ class MarketReportTests(unittest.TestCase):
         fetch_spot_rows.assert_called_once_with({"159655", "513650"})
         self.assertEqual(fetched_assets, qdii_assets)
         self.assertTrue(any(result.name == "标普500ETF 159655" for result in results))
+
+    def test_collect_assets_fetches_gold_and_qdii_open_funds(self) -> None:
+        gold_fund_assets = [("000216", "华安黄金ETF联接A 000216")]
+        qdii_open_fund_assets = [("013402", "华夏恒生科技ETF发起式联接(QDII)A 013402")]
+        fetched_assets: list[tuple[str, str]] = []
+
+        def fake_fetch_open_fund_asset(symbol: str, name: str) -> market_report.AssetResult:
+            fetched_assets.append((symbol, name))
+            return market_report.AssetResult(
+                name=name,
+                date="2026-06-18",
+                price=1.0,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=1_000_000_000,
+                market_cap_currency="CNY",
+            )
+
+        with (
+            patch.object(market_report, "GOLD_FUND_ASSETS", gold_fund_assets, create=True),
+            patch.object(market_report, "QDII_ETF_ASSETS", []),
+            patch.object(market_report, "QDII_OPEN_FUND_ASSETS", qdii_open_fund_assets, create=True),
+            patch.object(market_report, "fetch_us_stock_daily", return_value=pd.Series(dtype=float)),
+            patch.object(market_report, "fetch_sge_spot_history", return_value=pd.Series(dtype=float)),
+            patch.object(market_report, "fetch_foreign_futures_daily", return_value=pd.Series(dtype=float)),
+            patch.object(market_report, "fetch_lithium_futures_main", return_value=pd.Series(dtype=float)),
+            patch.object(market_report, "fetch_us_market_cap_rows", return_value={}, create=True),
+            patch.object(market_report, "fetch_qdii_spot_rows", return_value={}) as fetch_spot_rows,
+            patch.object(market_report, "fetch_open_fund_asset", side_effect=fake_fetch_open_fund_asset, create=True),
+            patch.object(market_report, "fetch_smm_battery_lithium_carbonate", side_effect=RuntimeError("skip")),
+            patch.object(market_report, "fetch_smm_new_energy_product", side_effect=RuntimeError("skip")),
+        ):
+            market_report.collect_assets()
+
+        fetch_spot_rows.assert_called_once_with(set())
+        self.assertEqual(fetched_assets, gold_fund_assets + qdii_open_fund_assets)
+
+    def test_fetch_open_fund_asset_uses_nav_series_and_metadata(self) -> None:
+        series = pd.Series(
+            [1.0, 1.2],
+            index=pd.to_datetime(["2026-06-17", "2026-06-18"]),
+        )
+        fetcher = getattr(market_report, "fetch_open_fund_asset", None)
+        self.assertIsNotNone(fetcher)
+
+        with (
+            patch.object(market_report, "fetch_open_fund_nav_series", return_value=series, create=True),
+            patch.object(
+                market_report,
+                "fetch_open_fund_metadata",
+                return_value=("华安黄金ETF联接A 000216", 12_345_000_000),
+                create=True,
+            ),
+        ):
+            result = fetcher("000216", "华安黄金ETF联接A 000216")
+
+        self.assertEqual(result.name, "华安黄金ETF联接A 000216")
+        self.assertEqual(result.price, 1.2)
+        self.assertEqual(result.market_cap, 12_345_000_000)
+        self.assertEqual(result.market_cap_currency, "CNY")
+
+    def test_fetch_open_fund_metadata_uses_detected_html_encoding(self) -> None:
+        html = """
+        <html>
+          <head><title>华安黄金易(ETF联接)A(000216)基金净值</title></head>
+          <body>规模：119.61亿元（2026-03-31）</body>
+        </html>
+        """
+
+        with patch.object(market_report.requests, "get", return_value=EncodedHtmlResponse(html)):
+            name, market_cap = market_report.fetch_open_fund_metadata("000216", "fallback 000216")
+
+        self.assertEqual(name, "华安黄金易(ETF联接)A 000216")
+        self.assertEqual(market_cap, 11_961_000_000)
 
     def test_fetch_us_market_cap_rows_queries_targeted_eastmoney_secids(self) -> None:
         response = FakeResponse(

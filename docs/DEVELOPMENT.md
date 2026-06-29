@@ -2,17 +2,18 @@
 
 ## 项目状态
 
-当前版本：`0.3.0`
+当前版本：`0.3.1`
 
 本项目是一个纯 Python 的每日市场价格日报自动化工具。运行时不依赖大模型；日报由 `market_report.py` 根据公开市场数据源和本地 CSV 缓存自动生成，并渲染为 Markdown 与 PNG 图片。
 
 当前实现支持：
 
 - 美股及美股 ETF：QQQ、QQQM、SPY、VOO、NVDA、AAPL、GOOGL、SPCX。
-- 黄金：Au99.99 和 AUUSDO/XAU。
+- 黄金：Au99.99、AUUSDO/XAU，以及华安黄金ETF联接A 000216。
 - 锂矿锂盐：LC0 期货、SMM 电池级碳酸锂，以及两个 SMM 锂辉石产品。
 - QDII 溢价率跟踪：513110、159696、159501、159660、513870、159941、513100、159655、159612、513500、513650。
-- 股票/基金类资产展示总市值；美股按“标普、纳指、个股”分组，QDII 按“标普、纳指”分组，并只在子板块内按总市值排序。
+- QDII 港股基金净值跟踪：华夏恒生科技ETF发起式联接(QDII)A 013402、工银港股红利ETF联接A 024247。
+- 股票/基金类资产展示总市值；美股按“标普、纳指、个股”分组，QDII 按“标普、纳指、港股”分组，并只在子板块内按总市值排序。
 - 通过 `lark-cli` 推送飞书图片消息，并支持可选的飞书/Slack webhook 文本推送。
 - 本地单元测试覆盖缓存回退、QDII 命名与清单、推送失败隔离、版本元数据、报表格式和市值排序。
 
@@ -21,7 +22,7 @@
 - `market_report.py`：主程序，包含数据抓取、缓存处理、报表渲染、图片渲染和推送逻辑。
 - `run_daily_report.sh`：本地手动运行和定时任务共用的 shell 入口。
 - `com.codex.market-daily-report.plist`：macOS launchd 定时任务参考配置。
-- `data/`：持久化市场数据缓存，历史涨跌幅和 QDII 溢价率计算依赖这些文件，应保留。
+- `data/`：持久化市场数据缓存，历史涨跌幅、开放式基金净值和 QDII 溢价率计算依赖这些文件，应保留。
 - `reports/`：生成的日报。正式日报使用 `YYYY-MM-DD.md` 和 `YYYY-MM-DD.png`，`latest.md` 指向最新 Markdown 报告。
 - `tests/`：本地单元测试。
 - `requirements.txt`：Python 运行依赖。
@@ -32,7 +33,7 @@
 
 保留：
 
-- `data/*.csv`，因为 SMM 和 QDII 历史计算依赖这些缓存。
+- `data/*.csv`，因为 SMM、开放式基金和 QDII 历史计算依赖这些缓存。
 - `reports/YYYY-MM-DD.md`、`reports/YYYY-MM-DD.png` 和 `reports/latest.md`，因为它们是正式生成的日报。
 - 源码、测试、文档、版本文件、调度脚本和运行脚本。
 
@@ -92,14 +93,15 @@ FEISHU_REPORT_USER_ID=<open_id> \
 
 1. `collect_assets()` 从 akshare、SMM、新浪和东方财富获取资产数据。
 2. 美股资产总市值优先通过东方财富美股定向行情接口读取；未命中的 ETF 显示为 `N/A`。
-3. QDII 使用 ETF 实时行情行获取当前溢价率、总市值和实时显示名称。
-4. QDII 单位净值历史缓存到 `data/qdii_nav_*.csv`。
-5. QDII 溢价率历史缓存到 `data/qdii_premium_*.csv`。
-6. SMM 产品价格缓存到 `data/smm_*.csv`。
-7. 报表渲染器会先按固定子板块顺序分组，再在各子板块内按总市值排序；缺失市值的资产排在对应子板块后面。
-8. `render_report()` 写出 Markdown 报告。
-9. `render_report_image()` 写出 PNG 图片。
-10. `deliver_report()` 尝试 webhook 和飞书推送；即使推送失败，也保留本地报告输出。
+3. QDII ETF 使用实时行情行获取当前溢价率、总市值和实时显示名称。
+4. QDII ETF 单位净值历史缓存到 `data/qdii_nav_*.csv`。
+5. QDII ETF 溢价率历史缓存到 `data/qdii_premium_*.csv`。
+6. 黄金基金和 QDII 港股开放式基金使用东方财富基金净值接口，净值历史缓存到 `data/fund_nav_*.csv`，名称和规模优先从天天基金页面解析。
+7. SMM 产品价格缓存到 `data/smm_*.csv`。
+8. 报表渲染器会先按固定子板块顺序分组，再在各子板块内按总市值排序；缺失市值的资产排在对应子板块后面。
+9. `render_report()` 写出 Markdown 报告。
+10. `render_report_image()` 写出 PNG 图片。
+11. `deliver_report()` 尝试 webhook 和飞书推送；即使推送失败，也保留本地报告输出。
 
 ## 部署说明
 
@@ -113,7 +115,7 @@ Linux 服务器应安装中文字体，例如 Noto CJK 或 Source Han Sans，保
 
 - `market_report.py` 仍是单文件主模块，可以运行，但后续拆分为数据源、缓存、计算、渲染和推送模块会更易维护。
 - 数据源依赖公开接口，响应字段和限流策略可能变化。
-- QDII 显示名称优先从东方财富实时行情解析；`QDII_ASSETS` 中保留静态名称作为兜底。
+- QDII ETF 显示名称优先从东方财富实时行情解析；开放式基金名称优先从天天基金页面解析；静态清单名称作为兜底。
 - 总市值依赖东方财富实时行情字段；如果资产缺失或字段不可用，会显示 `N/A`。
 - PNG 图片布局是固定宽度，当前主要按现有日报规模优化。
 - 监控资产仍写在 Python 常量里，暂未迁移到结构化配置文件。
