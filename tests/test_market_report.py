@@ -12,13 +12,22 @@ import market_report
 
 
 class FakeResponse:
-    def __init__(self, text: str = "", status_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        status_error: Exception | None = None,
+        json_data: dict[str, object] | None = None,
+    ) -> None:
         self.text = text
         self.status_error = status_error
+        self.json_data = json_data or {}
 
     def raise_for_status(self) -> None:
         if self.status_error:
             raise self.status_error
+
+    def json(self) -> dict[str, object]:
+        return self.json_data
 
 
 def smm_page_with_products(products: list[dict[str, object]]) -> str:
@@ -56,14 +65,218 @@ class MarketReportTests(unittest.TestCase):
             self.assertIn(symbol, name)
             self.assertIn(name, market_report.QDII_NAMES)
 
-    def test_qdii_config_includes_requested_nasdaq100_etfs(self) -> None:
-        requested_symbols = {"159941", "513870", "159660", "513390"}
+    def test_qdii_config_matches_image_list(self) -> None:
+        requested_symbols = {
+            "513110",
+            "159696",
+            "159501",
+            "159660",
+            "513870",
+            "159941",
+            "513100",
+            "159655",
+            "159612",
+            "513500",
+            "513650",
+        }
         configured_symbols = {symbol for symbol, _ in market_report.QDII_ASSETS}
 
-        self.assertTrue(requested_symbols.issubset(configured_symbols))
+        self.assertEqual(configured_symbols, requested_symbols)
         for symbol, name in market_report.QDII_ASSETS:
             self.assertIn(symbol, name)
             self.assertIn(name, market_report.QDII_NAMES)
+
+    def test_format_market_cap_uses_yi_units(self) -> None:
+        self.assertEqual(market_report.format_market_cap(12_345_000_000, "CNY"), "123.45亿元")
+        self.assertEqual(market_report.format_market_cap(987_654_321_000, "USD"), "9,876.54亿美元")
+        self.assertEqual(market_report.format_market_cap(None, "CNY"), "N/A")
+        self.assertEqual(market_report.format_market_cap(100, ""), "")
+
+    def test_group_items_sort_by_market_cap_descending_with_missing_last(self) -> None:
+        items = [
+            market_report.AssetResult(
+                name="QQQ",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=100,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="QQQM",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=None,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF SPY",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=300,
+                market_cap_currency="USD",
+            ),
+        ]
+
+        sorted_items = market_report.sorted_group_items(items)
+
+        self.assertEqual([item.name for item in sorted_items], ["标普500ETF SPY", "QQQ", "QQQM"])
+
+    def test_group_items_keep_original_order_when_all_market_caps_missing(self) -> None:
+        items = [
+            market_report.AssetResult(
+                name="纳指ETF华泰柏瑞 513110",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap_currency="CNY",
+            ),
+            market_report.AssetResult(
+                name="纳指ETF易方达 159696",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap_currency="CNY",
+            ),
+        ]
+
+        sorted_items = market_report.sorted_group_items(items)
+
+        self.assertEqual([item.name for item in sorted_items], ["纳指ETF华泰柏瑞 513110", "纳指ETF易方达 159696"])
+
+    def test_ordered_results_groups_us_by_sp500_nasdaq_then_stocks(self) -> None:
+        items = [
+            market_report.AssetResult(
+                name="QQQ",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=100,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="苹果 AAPL",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=300,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF VOO",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=50,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="QQQM",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=150,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="英伟达 NVDA",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=400,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF SPY",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=200,
+                market_cap_currency="USD",
+            ),
+        ]
+
+        ordered = market_report.ordered_results_for_report(items)
+
+        self.assertEqual(
+            [item.name for item in ordered],
+            ["标普500ETF SPY", "标普500ETF VOO", "QQQM", "QQQ", "英伟达 NVDA", "苹果 AAPL"],
+        )
+
+    def test_ordered_results_groups_qdii_by_sp500_then_nasdaq(self) -> None:
+        items = [
+            market_report.AssetResult(
+                name="纳指ETF广发 159941",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=100,
+                market_cap_currency="CNY",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF南方 513650",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=50,
+                market_cap_currency="CNY",
+            ),
+            market_report.AssetResult(
+                name="纳指ETF国泰 513100",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=300,
+                market_cap_currency="CNY",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF博时 513500",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=200,
+                market_cap_currency="CNY",
+            ),
+        ]
+
+        ordered = market_report.ordered_results_for_report(items)
+
+        self.assertEqual(
+            [item.name for item in ordered],
+            ["标普500ETF博时 513500", "标普500ETF南方 513650", "纳指ETF国泰 513100", "纳指ETF广发 159941"],
+        )
 
     def test_collect_assets_fetches_all_configured_qdii_symbols(self) -> None:
         qdii_assets = [("159655", "标普500ETF 159655"), ("513650", "标普500ETF 513650")]
@@ -90,6 +303,7 @@ class MarketReportTests(unittest.TestCase):
             patch.object(market_report, "fetch_sge_spot_history", return_value=pd.Series(dtype=float)),
             patch.object(market_report, "fetch_foreign_futures_daily", return_value=pd.Series(dtype=float)),
             patch.object(market_report, "fetch_lithium_futures_main", return_value=pd.Series(dtype=float)),
+            patch.object(market_report, "fetch_us_market_cap_rows", return_value={}, create=True),
             patch.object(market_report, "fetch_qdii_spot_rows", return_value={}) as fetch_spot_rows,
             patch.object(market_report, "fetch_qdii_asset", side_effect=fake_fetch_qdii_asset),
             patch.object(market_report, "fetch_smm_battery_lithium_carbonate", side_effect=RuntimeError("skip")),
@@ -100,6 +314,28 @@ class MarketReportTests(unittest.TestCase):
         fetch_spot_rows.assert_called_once_with({"159655", "513650"})
         self.assertEqual(fetched_assets, qdii_assets)
         self.assertTrue(any(result.name == "标普500ETF 159655" for result in results))
+
+    def test_fetch_us_market_cap_rows_queries_targeted_eastmoney_secids(self) -> None:
+        response = FakeResponse(
+            json_data={
+                "data": {
+                    "diff": [
+                        {"f12": "QQQ", "f20": 300_000_000_000},
+                        {"f12": "NVDA", "f20": 4_000_000_000_000},
+                        {"f12": "OTHER", "f20": 10},
+                    ]
+                }
+            }
+        )
+
+        with patch.object(market_report.requests, "get", return_value=response) as get:
+            caps = market_report.fetch_us_market_cap_rows({"QQQ", "NVDA"})
+
+        self.assertEqual(caps, {"QQQ": 300_000_000_000.0, "NVDA": 4_000_000_000_000.0})
+        secids = get.call_args.kwargs["params"]["secids"]
+        self.assertIn("105.QQQ", secids)
+        self.assertIn("106.QQQ", secids)
+        self.assertIn("107.QQQ", secids)
 
     def test_qdii_asset_uses_real_name_from_spot_row(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -126,11 +362,173 @@ class MarketReportTests(unittest.TestCase):
         self.assertEqual(result.name, "标普500ETF国泰 159612")
         self.assertTrue(any("159612" in name for name in market_report.QDII_NAMES))
 
+    def test_qdii_asset_sets_market_cap_from_spot_row(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_path = Path(temp_dir) / "premium.csv"
+            spot_rows = {
+                "159612": pd.Series(
+                    {
+                        "名称": "标普500ETF国泰",
+                        "基金折价率": -2.5,
+                        "数据日期": "2026-06-18",
+                        "总市值": 12_345_000_000,
+                    }
+                )
+            }
+            price_series = pd.Series([1.0], index=[pd.Timestamp("2026-06-18")])
+            nav_series = pd.Series([0.98], index=[pd.Timestamp("2026-06-18")])
+
+            with (
+                patch.object(market_report, "fetch_cn_etf_daily", return_value=price_series),
+                patch.object(market_report, "fetch_qdii_nav_series", return_value=nav_series),
+                patch.object(market_report, "qdii_premium_cache_path", return_value=cache_path),
+            ):
+                result = market_report.fetch_qdii_asset("159612", "标普500ETF 159612", spot_rows)
+
+        self.assertEqual(result.market_cap, 12_345_000_000)
+        self.assertEqual(result.market_cap_currency, "CNY")
+
     def test_render_report_generated_time_has_no_trailing_whitespace(self) -> None:
         report = market_report.render_report([])
         generated_line = next(line for line in report.splitlines() if line.startswith("生成时间："))
 
         self.assertEqual(generated_line, generated_line.rstrip())
+
+    def test_render_report_includes_market_cap_for_stocks_and_funds(self) -> None:
+        results = [
+            market_report.AssetResult(
+                name="QQQ",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=300_000_000_000,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="黄金现货 Au99.99",
+                date="2026-06-18",
+                price=800,
+                unit="元/克",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+            ),
+        ]
+
+        report = market_report.render_report(results)
+
+        self.assertIn("总市值", report.splitlines()[4])
+        self.assertIn("| QQQ | 2026-06-18 | 1.00 USD | 3,000.00亿美元 |", report)
+        self.assertIn("| 黄金现货 Au99.99 | 2026-06-18 | 800.00 元/克 |  |", report)
+
+    def test_render_feishu_card_sorts_group_items_by_market_cap(self) -> None:
+        results = [
+            market_report.AssetResult(
+                name="QQQ",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=100,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF SPY",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=300,
+                market_cap_currency="USD",
+            ),
+        ]
+
+        card = market_report.render_feishu_card(results)
+        contents = [
+            element["text"]["content"]
+            for element in card["elements"]
+            if element.get("tag") == "div" and element.get("text", {}).get("tag") == "lark_md"
+        ]
+
+        self.assertLess(
+            next(index for index, content in enumerate(contents) if "标普500ETF SPY" in content),
+            next(index for index, content in enumerate(contents) if "QQQ" in content),
+        )
+        self.assertTrue(any("总市值 0.00亿美元" in content for content in contents if "标普500ETF SPY" in content))
+
+    def test_render_feishu_card_includes_ordered_subsection_headers(self) -> None:
+        results = [
+            market_report.AssetResult(
+                name="QQQ",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=100,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="英伟达 NVDA",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=300,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF SPY",
+                date="2026-06-18",
+                price=1,
+                unit="USD",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=200,
+                market_cap_currency="USD",
+            ),
+            market_report.AssetResult(
+                name="纳指ETF广发 159941",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=100,
+                market_cap_currency="CNY",
+            ),
+            market_report.AssetResult(
+                name="标普500ETF博时 513500",
+                date="2026-06-18",
+                price=1,
+                unit="元",
+                source="test",
+                changes={label: None for label, _ in market_report.PERIODS},
+                market_cap=200,
+                market_cap_currency="CNY",
+            ),
+        ]
+
+        card = market_report.render_feishu_card(results)
+        contents = [
+            element["text"]["content"]
+            for element in card["elements"]
+            if element.get("tag") == "div" and element.get("text", {}).get("tag") == "lark_md"
+        ]
+
+        expected_headers = ["**美股**", "**标普**", "**纳指**", "**个股**", "**中国QDII**", "**标普**", "**纳指**"]
+        header_positions: list[int] = []
+        cursor = 0
+        for header in expected_headers:
+            position = next(index for index in range(cursor, len(contents)) if contents[index] == header)
+            header_positions.append(position)
+            cursor = position + 1
+
+        self.assertEqual(header_positions, sorted(header_positions))
 
     def test_smm_battery_missing_product_uses_existing_cache_and_notes_failure(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

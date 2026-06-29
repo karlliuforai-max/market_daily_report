@@ -77,18 +77,36 @@ US_STOCK_NAMES = {
     "谷歌 GOOGL",
     "SpaceX SPCX",
 }
+US_SP500_NAMES = {"标普500ETF SPY", "标普500ETF VOO"}
+US_NASDAQ_NAMES = {"QQQ", "QQQM"}
+US_MARKET_CAP_SYMBOLS = {
+    "QQQ": "QQQ",
+    "QQQM": "QQQM",
+    "SPY": "SPY",
+    "VOO": "VOO",
+    "NVDA": "NVDA",
+    "AAPL": "AAPL",
+    "GOOGL": "GOOGL",
+    "SPCX": "SPCX",
+}
+US_MARKET_PREFIXES = ("105", "106", "107")
 QDII_ASSETS: list[tuple[str, str]] = [
+    ("513110", "纳指ETF华泰柏瑞 513110"),
+    ("159696", "纳指ETF易方达 159696"),
+    ("159501", "纳指ETF嘉实 159501"),
+    ("159660", "纳指ETF汇添富 159660"),
+    ("513870", "纳指ETF富国 513870"),
+    ("159941", "纳指ETF广发 159941"),
+    ("513100", "纳指ETF国泰 513100"),
     ("159655", "标普500ETF华夏 159655"),
     ("159612", "标普500ETF国泰 159612"),
     ("513500", "标普500ETF博时 513500"),
     ("513650", "标普500ETF南方 513650"),
-    ("159941", "纳指ETF广发 159941"),
-    ("513870", "纳指ETF富国 513870"),
-    ("159660", "纳指ETF汇添富 159660"),
-    ("513390", "纳指100ETF博时 513390"),
 ]
 QDII_NAMES = {name for _, name in QDII_ASSETS}
 QDII_SYMBOLS = {symbol for symbol, _ in QDII_ASSETS}
+QDII_SP500_SYMBOLS = {"159655", "159612", "513500", "513650"}
+QDII_NASDAQ_SYMBOLS = QDII_SYMBOLS - QDII_SP500_SYMBOLS
 
 PERIODS: list[tuple[str, relativedelta]] = [
     ("1日", relativedelta(days=1)),
@@ -110,9 +128,24 @@ class AssetResult:
     source: str
     changes: dict[str, float | None]
     note: str = ""
+    market_cap: float | None = None
+    market_cap_currency: str = ""
     extra_label: str = ""
     extra_value: float | None = None
     extra_changes: dict[str, float | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ReportSubsection:
+    name: str
+    predicate: Callable[[AssetResult], bool]
+
+
+@dataclass(frozen=True)
+class ReportGroup:
+    name: str
+    predicate: Callable[[AssetResult], bool]
+    subsections: tuple[ReportSubsection, ...] = ()
 
 
 def ensure_dirs() -> None:
@@ -180,6 +213,32 @@ def format_change(value: float | None) -> str:
     return f"{value:+.2f}%"
 
 
+def format_market_cap(value: float | None, currency: str) -> str:
+    if not currency:
+        return ""
+    if value is None:
+        return "N/A"
+    unit = "亿美元" if currency == "USD" else "亿元"
+    return f"{value / 100_000_000:,.2f}{unit}"
+
+
+def market_cap_text(item: AssetResult) -> str:
+    return format_market_cap(item.market_cap, item.market_cap_currency)
+
+
+def sorted_group_items(items: list[AssetResult]) -> list[AssetResult]:
+    if not any(item.market_cap is not None for item in items):
+        return items
+    return sorted(
+        items,
+        key=lambda item: (
+            item.market_cap is None,
+            -(item.market_cap or 0),
+            item.name,
+        ),
+    )
+
+
 def format_card_change(value: float | None) -> str:
     text = format_change(value)
     if value is None:
@@ -200,9 +259,27 @@ def image_color_for_change(value: float | None) -> tuple[int, int, int]:
     return (220, 38, 38) if value > 0 else (5, 150, 105)
 
 
-def asset_from_series(name: str, series: pd.Series, unit: str, source: str, note: str = "") -> AssetResult:
+def asset_from_series(
+    name: str,
+    series: pd.Series,
+    unit: str,
+    source: str,
+    note: str = "",
+    market_cap: float | None = None,
+    market_cap_currency: str = "",
+) -> AssetResult:
     if series.empty:
-        return AssetResult(name=name, date="N/A", price=None, unit=unit, source=source, changes=changes_for(series), note=note)
+        return AssetResult(
+            name=name,
+            date="N/A",
+            price=None,
+            unit=unit,
+            source=source,
+            changes=changes_for(series),
+            note=note,
+            market_cap=market_cap,
+            market_cap_currency=market_cap_currency,
+        )
 
     latest_date = series.index.max()
     return AssetResult(
@@ -213,6 +290,8 @@ def asset_from_series(name: str, series: pd.Series, unit: str, source: str, note
         source=source,
         changes=changes_for(series),
         note=note,
+        market_cap=market_cap,
+        market_cap_currency=market_cap_currency,
     )
 
 
@@ -224,6 +303,37 @@ def fetch_us_stock_daily(symbol: str) -> pd.Series:
     series = pd.Series(pd.to_numeric(data["close"], errors="coerce").values, index=pd.to_datetime(data["date"]))
     cutoff = datetime.now() - relativedelta(months=18)
     return normalize_series(series).loc[cutoff:]
+
+
+def fetch_us_market_cap_rows(symbols: set[str]) -> dict[str, float]:
+    rows: dict[str, float] = {}
+    if not symbols:
+        return rows
+
+    secids = ",".join(f"{prefix}.{symbol}" for symbol in sorted(symbols) for prefix in US_MARKET_PREFIXES)
+    response = requests.get(
+        "https://push2.eastmoney.com/api/qt/ulist.np/get",
+        params={
+            "fltt": "2",
+            "invt": "2",
+            "fields": "f12,f13,f14,f20",
+            "secids": secids,
+        },
+        timeout=20,
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/center/gridlist.html"},
+    )
+    response.raise_for_status()
+    payload = response.json()
+    diff = ((payload.get("data") or {}).get("diff") or [])  # type: ignore[union-attr]
+    raw_items = diff.values() if isinstance(diff, dict) else diff
+    for item in raw_items:
+        symbol = str(item.get("f12") or "").strip()
+        if symbol not in symbols:
+            continue
+        market_cap = pd.to_numeric(pd.Series([item.get("f20")]), errors="coerce").iloc[0]
+        if not pd.isna(market_cap):
+            rows[symbol] = float(market_cap)
+    return rows
 
 
 def fetch_foreign_futures_daily(symbol: str) -> pd.Series:
@@ -384,6 +494,88 @@ def is_qdii_result(item: AssetResult) -> bool:
     return any(symbol in item.name for symbol in QDII_SYMBOLS)
 
 
+def is_us_result(item: AssetResult) -> bool:
+    return item.name in US_STOCK_NAMES
+
+
+def is_us_sp500_result(item: AssetResult) -> bool:
+    return item.name in US_SP500_NAMES
+
+
+def is_us_nasdaq_result(item: AssetResult) -> bool:
+    return item.name in US_NASDAQ_NAMES
+
+
+def is_us_individual_result(item: AssetResult) -> bool:
+    return is_us_result(item) and not is_us_sp500_result(item) and not is_us_nasdaq_result(item)
+
+
+def is_qdii_sp500_result(item: AssetResult) -> bool:
+    return any(symbol in item.name for symbol in QDII_SP500_SYMBOLS)
+
+
+def is_qdii_nasdaq_result(item: AssetResult) -> bool:
+    return any(symbol in item.name for symbol in QDII_NASDAQ_SYMBOLS)
+
+
+def report_group_definitions() -> list[ReportGroup]:
+    return [
+        ReportGroup(
+            "美股",
+            is_us_result,
+            (
+                ReportSubsection("标普", is_us_sp500_result),
+                ReportSubsection("纳指", is_us_nasdaq_result),
+                ReportSubsection("个股", is_us_individual_result),
+            ),
+        ),
+        ReportGroup(
+            "中国QDII",
+            is_qdii_result,
+            (
+                ReportSubsection("标普", is_qdii_sp500_result),
+                ReportSubsection("纳指", is_qdii_nasdaq_result),
+            ),
+        ),
+        ReportGroup("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
+        ReportGroup("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
+    ]
+
+
+def report_group_sections(results: list[AssetResult], group: ReportGroup) -> list[tuple[str | None, list[AssetResult]]]:
+    group_items = [item for item in results if group.predicate(item)]
+    if not group_items:
+        return []
+    if not group.subsections:
+        return [(None, sorted_group_items(group_items))]
+
+    sections: list[tuple[str | None, list[AssetResult]]] = []
+    seen_ids: set[int] = set()
+    for subsection in group.subsections:
+        items = [item for item in group_items if subsection.predicate(item)]
+        if not items:
+            continue
+        sections.append((subsection.name, sorted_group_items(items)))
+        seen_ids.update(id(item) for item in items)
+
+    other_items = [item for item in group_items if id(item) not in seen_ids]
+    if other_items:
+        sections.append(("其他", sorted_group_items(other_items)))
+    return sections
+
+
+def ordered_results_for_report(results: list[AssetResult]) -> list[AssetResult]:
+    ordered: list[AssetResult] = []
+    seen_ids: set[int] = set()
+    for group in report_group_definitions():
+        for _, section_items in report_group_sections(results, group):
+            for item in section_items:
+                ordered.append(item)
+                seen_ids.add(id(item))
+    ordered.extend(item for item in results if id(item) not in seen_ids)
+    return ordered
+
+
 def fetch_eastmoney_qdii_nav_records(
     symbol: str,
     start_date: str = "2000-01-01",
@@ -497,10 +689,14 @@ def fetch_qdii_asset(
     spot = spot_rows.get(symbol)
     display_name = qdii_name_from_spot(symbol, name, spot)
     price_series = fetch_cn_etf_daily(symbol)
-    result = asset_from_series(display_name, price_series, "元", "新浪行情/东方财富")
+    result = asset_from_series(display_name, price_series, "元", "新浪行情/东方财富", market_cap_currency="CNY")
     if spot is None:
         result.note = "QDII现货溢价率抓取失败：东方财富现货列表未返回该基金。"
         return result
+
+    market_cap = pd.to_numeric(pd.Series([spot.get("总市值")]), errors="coerce").iloc[0]
+    if not pd.isna(market_cap):
+        result.market_cap = float(market_cap)
 
     discount_rate = pd.to_numeric(pd.Series([spot.get("基金折价率")]), errors="coerce").iloc[0]
     if pd.isna(discount_rate):
@@ -620,9 +816,25 @@ def fetch_smm_new_energy_product(config: dict[str, object]) -> tuple[pd.Series, 
     return normalize_series(series), unit, note
 
 
-def safe_fetch(name: str, unit: str, source: str, fetcher: Callable[[], pd.Series], note: str = "") -> AssetResult:
+def safe_fetch(
+    name: str,
+    unit: str,
+    source: str,
+    fetcher: Callable[[], pd.Series],
+    note: str = "",
+    market_cap: float | None = None,
+    market_cap_currency: str = "",
+) -> AssetResult:
     try:
-        return asset_from_series(name, fetcher(), unit=unit, source=source, note=note)
+        return asset_from_series(
+            name,
+            fetcher(),
+            unit=unit,
+            source=source,
+            note=note,
+            market_cap=market_cap,
+            market_cap_currency=market_cap_currency,
+        )
     except Exception as exc:
         return AssetResult(
             name=name,
@@ -632,19 +844,82 @@ def safe_fetch(name: str, unit: str, source: str, fetcher: Callable[[], pd.Serie
             source=source,
             changes={label: None for label, _ in PERIODS},
             note=f"抓取失败：{exc}",
+            market_cap=market_cap,
+            market_cap_currency=market_cap_currency,
         )
 
 
 def collect_assets() -> list[AssetResult]:
+    try:
+        us_market_caps = fetch_us_market_cap_rows(set(US_MARKET_CAP_SYMBOLS.values()))
+    except Exception:
+        us_market_caps = {}
+
     results = [
-        safe_fetch("QQQ", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("QQQ")),
-        safe_fetch("QQQM", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("QQQM")),
-        safe_fetch("标普500ETF SPY", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("SPY")),
-        safe_fetch("标普500ETF VOO", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("VOO")),
-        safe_fetch("英伟达 NVDA", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("NVDA")),
-        safe_fetch("苹果 AAPL", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("AAPL")),
-        safe_fetch("谷歌 GOOGL", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("GOOGL")),
-        safe_fetch("SpaceX SPCX", "USD", "新浪财经/akshare", lambda: fetch_us_stock_daily("SPCX")),
+        safe_fetch(
+            "QQQ",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("QQQ"),
+            market_cap=us_market_caps.get("QQQ"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "QQQM",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("QQQM"),
+            market_cap=us_market_caps.get("QQQM"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "标普500ETF SPY",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("SPY"),
+            market_cap=us_market_caps.get("SPY"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "标普500ETF VOO",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("VOO"),
+            market_cap=us_market_caps.get("VOO"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "英伟达 NVDA",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("NVDA"),
+            market_cap=us_market_caps.get("NVDA"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "苹果 AAPL",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("AAPL"),
+            market_cap=us_market_caps.get("AAPL"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "谷歌 GOOGL",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("GOOGL"),
+            market_cap=us_market_caps.get("GOOGL"),
+            market_cap_currency="USD",
+        ),
+        safe_fetch(
+            "SpaceX SPCX",
+            "USD",
+            "新浪财经/akshare",
+            lambda: fetch_us_stock_daily("SPCX"),
+            market_cap=us_market_caps.get("SPCX"),
+            market_cap_currency="USD",
+        ),
         safe_fetch("黄金现货 Au99.99", "元/克", "上海黄金交易所/akshare", lambda: fetch_sge_spot_history("Au99.99")),
         safe_fetch("伦敦金现 AUUSDO", "USD/oz", "新浪外盘 XAU/akshare", lambda: fetch_foreign_futures_daily("XAU")),
         safe_fetch("碳酸锂期货主连 LC0", "元/吨", "新浪期货/akshare", fetch_lithium_futures_main),
@@ -674,6 +949,7 @@ def collect_assets() -> list[AssetResult]:
                     source="新浪行情/东方财富",
                     changes={label: None for label, _ in PERIODS},
                     note=f"抓取失败：{exc}",
+                    market_cap_currency="CNY",
                 )
             )
 
@@ -716,7 +992,7 @@ def collect_assets() -> list[AssetResult]:
 
 def render_report(results: list[AssetResult]) -> str:
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
-    headers = ["标的", "日期", "最新价", "附加指标", *[label for label, _ in PERIODS], "来源"]
+    headers = ["标的", "日期", "最新价", "总市值", "附加指标", *[label for label, _ in PERIODS], "来源"]
     lines = [
         "# 每日市场价格报告",
         "",
@@ -726,11 +1002,12 @@ def render_report(results: list[AssetResult]) -> str:
         "| " + " | ".join(["---"] * len(headers)) + " |",
     ]
 
-    for result in results:
+    for result in ordered_results_for_report(results):
         row = [
             result.name,
             result.date,
             f"{format_price(result.price)} {result.unit}" if result.price is not None else "N/A",
+            market_cap_text(result),
             f"{result.extra_label} {format_change(result.extra_value)}" if result.extra_label else "",
             *[format_change(result.changes.get(label)) for label, _ in PERIODS],
             result.source,
@@ -754,12 +1031,7 @@ def render_report(results: list[AssetResult]) -> str:
 
 def render_feishu_card(results: list[AssetResult]) -> dict[str, object]:
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
-    groups = [
-        ("美股", lambda item: item.name in US_STOCK_NAMES),
-        ("中国QDII", is_qdii_result),
-        ("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
-        ("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
-    ]
+    groups = report_group_definitions()
 
     elements: list[dict[str, object]] = [
         {
@@ -772,39 +1044,44 @@ def render_feishu_card(results: list[AssetResult]) -> dict[str, object]:
         {"tag": "hr"},
     ]
 
-    for group_name, predicate in groups:
-        group_items = [item for item in results if predicate(item)]
-        if not group_items:
+    for group in groups:
+        sections = report_group_sections(results, group)
+        if not sections:
             continue
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**{group_name}**"}})
-        for item in group_items:
-            price = f"{format_price(item.price)} {item.unit}" if item.price is not None else "N/A"
-            price_color = card_color_for_change(item.changes.get("1日"))
-            if price_color:
-                price = f"<font color='{price_color}'>{price}</font>"
-            extra = ""
-            if item.extra_label:
-                extra = f"\n{item.extra_label} {format_card_change(item.extra_value)}"
-            content = (
-                f"**{item.name}**\n"
-                f"{price} ｜ {item.date}{extra}\n"
-                f"1日 {format_card_change(item.changes.get('1日'))}   "
-                f"7日 {format_card_change(item.changes.get('7日'))}   "
-                f"30日 {format_card_change(item.changes.get('30日'))}   "
-                f"3月 {format_card_change(item.changes.get('3个月'))}   "
-                f"6月 {format_card_change(item.changes.get('半年'))}   "
-                f"1年 {format_card_change(item.changes.get('1年'))}"
-            )
-            if item.extra_label:
-                content += (
-                    f"\n溢1日 {format_card_change(item.extra_changes.get('1日'))}   "
-                    f"溢7日 {format_card_change(item.extra_changes.get('7日'))}   "
-                    f"溢30日 {format_card_change(item.extra_changes.get('30日'))}   "
-                    f"溢3月 {format_card_change(item.extra_changes.get('3个月'))}   "
-                    f"溢6月 {format_card_change(item.extra_changes.get('半年'))}   "
-                    f"溢1年 {format_card_change(item.extra_changes.get('1年'))}"
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**{group.name}**"}})
+        for subsection_name, group_items in sections:
+            if subsection_name:
+                elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**{subsection_name}**"}})
+            for item in group_items:
+                price = f"{format_price(item.price)} {item.unit}" if item.price is not None else "N/A"
+                price_color = card_color_for_change(item.changes.get("1日"))
+                if price_color:
+                    price = f"<font color='{price_color}'>{price}</font>"
+                extra = ""
+                if item.extra_label:
+                    extra = f"\n{item.extra_label} {format_card_change(item.extra_value)}"
+                cap = market_cap_text(item)
+                cap_suffix = f" ｜ 总市值 {cap}" if cap else ""
+                content = (
+                    f"**{item.name}**\n"
+                    f"{price} ｜ {item.date}{cap_suffix}{extra}\n"
+                    f"1日 {format_card_change(item.changes.get('1日'))}   "
+                    f"7日 {format_card_change(item.changes.get('7日'))}   "
+                    f"30日 {format_card_change(item.changes.get('30日'))}   "
+                    f"3月 {format_card_change(item.changes.get('3个月'))}   "
+                    f"6月 {format_card_change(item.changes.get('半年'))}   "
+                    f"1年 {format_card_change(item.changes.get('1年'))}"
                 )
-            elements.append({"tag": "div", "text": {"tag": "lark_md", "content": content}})
+                if item.extra_label:
+                    content += (
+                        f"\n溢1日 {format_card_change(item.extra_changes.get('1日'))}   "
+                        f"溢7日 {format_card_change(item.extra_changes.get('7日'))}   "
+                        f"溢30日 {format_card_change(item.extra_changes.get('30日'))}   "
+                        f"溢3月 {format_card_change(item.extra_changes.get('3个月'))}   "
+                        f"溢6月 {format_card_change(item.extra_changes.get('半年'))}   "
+                        f"溢1年 {format_card_change(item.extra_changes.get('1年'))}"
+                    )
+                elements.append({"tag": "div", "text": {"tag": "lark_md", "content": content}})
         elements.append({"tag": "hr"})
 
     notes = [item for item in results if item.note]
@@ -863,26 +1140,26 @@ def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
     margin = 48
     header_height = 170
     group_gap = 34
+    subsection_gap = 30
     card_gap = 18
     base_card_height = 136
     extra_card_height = 210
     footer_height = 110
-    groups = [
-        ("美股", lambda item: item.name in US_STOCK_NAMES),
-        ("中国QDII", is_qdii_result),
-        ("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
-        ("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
-    ]
-    visible_groups = [(name, [item for item in results if predicate(item)]) for name, predicate in groups]
-    visible_groups = [(name, items) for name, items in visible_groups if items]
+    groups = report_group_definitions()
+    visible_groups = [(group.name, report_group_sections(results, group)) for group in groups]
+    visible_groups = [(name, sections) for name, sections in visible_groups if sections]
     height = (
         header_height
         + footer_height
         + sum(
             group_gap
-            + sum(extra_card_height if item.extra_label else base_card_height for item in items)
-            + max(0, len(items) - 1) * card_gap
-            for _, items in visible_groups
+            + sum(
+                (subsection_gap if subsection_name else 0)
+                + sum(extra_card_height if item.extra_label else base_card_height for item in items)
+                + max(0, len(items) - 1) * card_gap
+                for subsection_name, items in sections
+            )
+            for _, sections in visible_groups
         )
         + 150
     )
@@ -903,6 +1180,7 @@ def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
         "time": load_report_font(22),
         "legend": load_report_font(20, bold=True),
         "group": load_report_font(28, bold=True),
+        "subgroup": load_report_font(22, bold=True),
         "name": load_report_font(25, bold=True),
         "date": load_report_font(21),
         "price": load_report_font(31),
@@ -918,71 +1196,63 @@ def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
     draw.text((780, 109), "红涨 · 绿跌", font=fonts["legend"], fill=(226, 232, 240))
 
     y = header_height + 30
-    for group_name, items in visible_groups:
+    for group_name, sections in visible_groups:
         draw.text((margin, y), group_name, font=fonts["group"], fill=colors["text"])
         y += group_gap + 4
-        for item in items:
-            card_height = extra_card_height if item.extra_label else base_card_height
-            x0 = margin
-            y0 = y
-            x1 = width - margin
-            y1 = y + card_height
-            draw.rounded_rectangle((x0, y0, x1, y1), radius=18, fill=colors["card"], outline=colors["border"], width=1)
+        for subsection_name, items in sections:
+            if subsection_name:
+                draw.text((margin + 4, y), subsection_name, font=fonts["subgroup"], fill=colors["muted"])
+                y += subsection_gap
+            for item in items:
+                card_height = extra_card_height if item.extra_label else base_card_height
+                x0 = margin
+                y0 = y
+                x1 = width - margin
+                y1 = y + card_height
+                draw.rounded_rectangle((x0, y0, x1, y1), radius=18, fill=colors["card"], outline=colors["border"], width=1)
 
-            name = fit_text(draw, item.name, fonts["name"], 700)
-            draw.text((x0 + 26, y0 + 18), name, font=fonts["name"], fill=colors["text"])
-            draw.text((x1 - 190, y0 + 24), item.date, font=fonts["date"], fill=colors["muted"])
+                cap = market_cap_text(item)
+                name_max_width = 520 if cap else 700
+                name = fit_text(draw, item.name, fonts["name"], name_max_width)
+                draw.text((x0 + 26, y0 + 18), name, font=fonts["name"], fill=colors["text"])
+                draw.text((x1 - 190, y0 + 24), item.date, font=fonts["date"], fill=colors["muted"])
+                if cap:
+                    cap_text = fit_text(draw, f"总市值 {cap}", fonts["date"], 250)
+                    cap_x = x1 - text_width(draw, cap_text, fonts["date"]) - 220
+                    draw.text((cap_x, y0 + 24), cap_text, font=fonts["date"], fill=colors["muted"])
 
-            price = f"{format_price(item.price)} {item.unit}" if item.price is not None else "N/A"
-            draw.text(
-                (x0 + 26, y0 + 58),
-                price,
-                font=fonts["price"],
-                fill=image_color_for_change(item.changes.get("1日")),
-            )
-            if item.extra_label:
-                extra_text = f"当前{item.extra_label} {format_change(item.extra_value)}"
-                extra_w = text_width(draw, extra_text, fonts["pill"]) + 24
-                draw.rounded_rectangle(
-                    (x1 - extra_w - 26, y0 + 60, x1 - 26, y0 + 92),
-                    radius=16,
-                    fill=(255, 247, 237),
-                    outline=(253, 186, 116),
-                    width=1,
-                )
+                price = f"{format_price(item.price)} {item.unit}" if item.price is not None else "N/A"
                 draw.text(
-                    (x1 - extra_w - 14, y0 + 65),
-                    extra_text,
-                    font=fonts["pill"],
-                    fill=image_color_for_change(item.extra_value),
+                    (x0 + 26, y0 + 58),
+                    price,
+                    font=fonts["price"],
+                    fill=image_color_for_change(item.changes.get("1日")),
                 )
+                if item.extra_label:
+                    extra_text = f"当前{item.extra_label} {format_change(item.extra_value)}"
+                    extra_w = text_width(draw, extra_text, fonts["pill"]) + 24
+                    draw.rounded_rectangle(
+                        (x1 - extra_w - 26, y0 + 60, x1 - 26, y0 + 92),
+                        radius=16,
+                        fill=(255, 247, 237),
+                        outline=(253, 186, 116),
+                        width=1,
+                    )
+                    draw.text(
+                        (x1 - extra_w - 14, y0 + 65),
+                        extra_text,
+                        font=fonts["pill"],
+                        fill=image_color_for_change(item.extra_value),
+                    )
 
-            pill_x = x0 + 26
-            pill_y = y0 + 96 if item.extra_label else y0 + 102
-            if item.extra_label:
-                draw.line((x0 + 24, y0 + 102, x1 - 24, y0 + 102), fill=colors["pill_border"], width=1)
-                draw.text((x0 + 26, pill_y - 3), "价格涨跌幅", font=fonts["pill"], fill=colors["muted"])
-                pill_x = x0 + 140
-            for display_label, change_key in IMAGE_PERIODS:
-                value = item.changes.get(change_key)
-                text = f"{display_label}{format_change(value)}"
-                pill_w = text_width(draw, text, fonts["pill"]) + 18
-                draw.rounded_rectangle(
-                    (pill_x, pill_y - 6, pill_x + pill_w, pill_y + 26),
-                    radius=16,
-                    fill=(255, 255, 255),
-                    outline=colors["pill_border"],
-                    width=1,
-                )
-                draw.text((pill_x + 9, pill_y - 3), text, font=fonts["pill"], fill=image_color_for_change(value))
-                pill_x += pill_w + 8
-
-            if item.extra_label:
-                pill_x = x0 + 140
-                pill_y = y0 + 146
-                draw.text((x0 + 26, pill_y - 3), "历史溢价率", font=fonts["pill"], fill=colors["muted"])
+                pill_x = x0 + 26
+                pill_y = y0 + 96 if item.extra_label else y0 + 102
+                if item.extra_label:
+                    draw.line((x0 + 24, y0 + 102, x1 - 24, y0 + 102), fill=colors["pill_border"], width=1)
+                    draw.text((x0 + 26, pill_y - 3), "价格涨跌幅", font=fonts["pill"], fill=colors["muted"])
+                    pill_x = x0 + 140
                 for display_label, change_key in IMAGE_PERIODS:
-                    value = item.extra_changes.get(change_key)
+                    value = item.changes.get(change_key)
                     text = f"{display_label}{format_change(value)}"
                     pill_w = text_width(draw, text, fonts["pill"]) + 18
                     draw.rounded_rectangle(
@@ -995,7 +1265,25 @@ def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
                     draw.text((pill_x + 9, pill_y - 3), text, font=fonts["pill"], fill=image_color_for_change(value))
                     pill_x += pill_w + 8
 
-            y += card_height + card_gap
+                if item.extra_label:
+                    pill_x = x0 + 140
+                    pill_y = y0 + 146
+                    draw.text((x0 + 26, pill_y - 3), "历史溢价率", font=fonts["pill"], fill=colors["muted"])
+                    for display_label, change_key in IMAGE_PERIODS:
+                        value = item.extra_changes.get(change_key)
+                        text = f"{display_label}{format_change(value)}"
+                        pill_w = text_width(draw, text, fonts["pill"]) + 18
+                        draw.rounded_rectangle(
+                            (pill_x, pill_y - 6, pill_x + pill_w, pill_y + 26),
+                            radius=16,
+                            fill=(255, 255, 255),
+                            outline=colors["pill_border"],
+                            width=1,
+                        )
+                        draw.text((pill_x + 9, pill_y - 3), text, font=fonts["pill"], fill=image_color_for_change(value))
+                        pill_x += pill_w + 8
+
+                y += card_height + card_gap
         y += 16
 
     footer = "数据源：akshare / SMM / 新浪行情 / 东方财富；SMM与QDII溢价率历史随本地缓存逐日补齐"

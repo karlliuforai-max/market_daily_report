@@ -1,17 +1,24 @@
-# Changelog
+# 变更记录
+
+## 0.3.0 - 2026-06-29
+
+- 按用户提供的 QDII 截图更新默认监控清单：513110、159696、159501、159660、513870、159941、513100、159655、159612、513500、513650。
+- 在 Markdown、飞书卡片和 PNG 图片日报中，为股票/基金类资产新增总市值展示。
+- 美股按“标普、纳指、个股”分组，QDII 按“标普、纳指”分组；排序只在子板块内按总市值降序进行，缺失市值的资产排在子板块末尾。
+- 新增单元测试，覆盖 QDII 清单、市值格式化与抓取、QDII 市值解析，以及板块排序。
 
 ## 0.2.0 - 2026-06-29
 
-- Added QDII monitoring for S&P 500 and Nasdaq-related ETFs: 159655, 159612, 513500, 513650, 159941, 513870, 159660, and 513390.
-- Resolved QDII display names from live market data, with static names retained as fallbacks.
-- Added QDII NAV/premium caches for the expanded ETF set.
-- Added unit tests for cache fallback behavior, QDII configuration, delivery error isolation, version metadata, and report formatting.
-- Added `requirements.txt` and improved README setup, test, deployment, and delivery notes.
-- Made report delivery resilient so a push failure does not prevent Markdown report generation.
-- Cleaned obsolete preview/test report images from the repository.
+- 新增标普 500 和纳指相关 QDII ETF 监控：159655、159612、513500、513650、159941、513870、159660、513390。
+- QDII 显示名称改为优先从实时行情数据解析，静态名称作为兜底。
+- 为扩展后的 ETF 清单新增 QDII 单位净值和溢价率缓存。
+- 新增单元测试，覆盖缓存回退、QDII 配置、推送失败隔离、版本元数据和报表格式。
+- 新增 `requirements.txt`，并完善 README 中的环境准备、测试、部署和推送说明。
+- 推送流程改为容错模式：推送失败不会阻止 Markdown 报告落盘。
+- 清理仓库中过时的预览/测试日报图片。
 
 ## 0.1.0 - 2026-06-19
 
-- Initial daily market report generator.
-- Added Markdown report output, PNG image rendering, and optional Feishu/Slack delivery.
-- Added market data coverage for US ETFs/stocks, gold, lithium futures, SMM lithium prices, and initial QDII premium tracking.
+- 初始化每日市场价格日报生成器。
+- 新增 Markdown 报告输出、PNG 图片渲染，以及可选飞书/Slack 推送。
+- 新增美股 ETF/个股、黄金、锂期货、SMM 锂价和初始 QDII 溢价率跟踪。
