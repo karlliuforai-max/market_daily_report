@@ -25,6 +25,17 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 REPORTS_DIR = BASE_DIR / "reports"
 LOGS_DIR = BASE_DIR / "logs"
+VERSION_FILE = BASE_DIR / "VERSION"
+
+
+def read_project_version() -> str:
+    try:
+        return VERSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "0.0.0"
+
+
+PROJECT_VERSION = read_project_version()
 
 SMM_URL = "https://hq.smm.cn/h5/Li2CO3"
 SMM_NEW_ENERGY_URL = "https://newenergy.smm.cn/price/14042-15010-0"
@@ -66,7 +77,18 @@ US_STOCK_NAMES = {
     "谷歌 GOOGL",
     "SpaceX SPCX",
 }
-QDII_NAMES = {"标普500ETF博时 513500", "纳指ETF广发 159941"}
+QDII_ASSETS: list[tuple[str, str]] = [
+    ("159655", "标普500ETF华夏 159655"),
+    ("159612", "标普500ETF国泰 159612"),
+    ("513500", "标普500ETF博时 513500"),
+    ("513650", "标普500ETF南方 513650"),
+    ("159941", "纳指ETF广发 159941"),
+    ("513870", "纳指ETF富国 513870"),
+    ("159660", "纳指ETF汇添富 159660"),
+    ("513390", "纳指100ETF博时 513390"),
+]
+QDII_NAMES = {name for _, name in QDII_ASSETS}
+QDII_SYMBOLS = {symbol for symbol, _ in QDII_ASSETS}
 
 PERIODS: list[tuple[str, relativedelta]] = [
     ("1日", relativedelta(days=1)),
@@ -284,6 +306,8 @@ def fetch_smm_battery_lithium_carbonate() -> tuple[pd.Series, str]:
                     records.append({"date": row.get("renew_date"), "close": row.get("average")})
 
         fresh = pd.DataFrame(records, columns=["date", "close"])
+        if fresh.empty:
+            raise RuntimeError(f"SMM product {SMM_PRODUCT_ID} not found in page data")
         combined = pd.concat([load_smm_cache(), fresh], ignore_index=True)
         save_smm_cache(combined)
     except Exception as exc:
@@ -338,7 +362,33 @@ def qdii_nav_cache_path(symbol: str) -> Path:
     return DATA_DIR / f"qdii_nav_{symbol}.csv"
 
 
-def fetch_eastmoney_qdii_nav_records(symbol: str) -> pd.DataFrame:
+def format_qdii_name(symbol: str, name: object) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return symbol
+    if symbol in text:
+        return text
+    return f"{text} {symbol}"
+
+
+def qdii_name_from_spot(symbol: str, fallback_name: str, spot: pd.Series | None) -> str:
+    if spot is None:
+        return fallback_name
+    name = spot.get("名称")
+    if pd.isna(name):
+        return fallback_name
+    return format_qdii_name(symbol, name)
+
+
+def is_qdii_result(item: AssetResult) -> bool:
+    return any(symbol in item.name for symbol in QDII_SYMBOLS)
+
+
+def fetch_eastmoney_qdii_nav_records(
+    symbol: str,
+    start_date: str = "2000-01-01",
+    end_date: str = "2050-01-01",
+) -> pd.DataFrame:
     url = "https://api.fund.eastmoney.com/f10/lsjz"
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -346,9 +396,9 @@ def fetch_eastmoney_qdii_nav_records(symbol: str) -> pd.DataFrame:
     }
     base_params = {
         "fundCode": symbol,
-        "pageSize": "20",
-        "startDate": "2000-01-01",
-        "endDate": "2050-01-01",
+        "pageSize": "200",
+        "startDate": start_date,
+        "endDate": end_date,
     }
 
     def request_page(page_index: int) -> dict[str, object]:
@@ -387,16 +437,32 @@ def fetch_eastmoney_qdii_nav_records(symbol: str) -> pd.DataFrame:
 
 def fetch_qdii_nav_series(symbol: str) -> pd.Series:
     cache_path = qdii_nav_cache_path(symbol)
+    cached_records = load_price_cache(cache_path)
+    cached_series = price_records_to_series(cached_records)
+    start_date = "2000-01-01"
+    if not cached_series.empty:
+        start_date = cached_series.index.max().strftime("%Y-%m-%d")
+    end_date = datetime.now().strftime("%Y-%m-%d")
     fetch_error: Exception | None = None
     for attempt in range(2):
         try:
-            fresh = fetch_eastmoney_qdii_nav_records(symbol)
+            fresh = fetch_eastmoney_qdii_nav_records(symbol, start_date=start_date, end_date=end_date)
             fresh_series = price_records_to_series(fresh)
             if fresh_series.empty:
-                raise RuntimeError(f"Eastmoney nav API returned no valid nav rows for {symbol}")
+                if cached_series.empty:
+                    raise RuntimeError(f"Eastmoney nav API returned no valid nav rows for {symbol}")
+                fetch_error = None
+                break
+            combined = pd.concat(
+                [
+                    cached_records,
+                    pd.DataFrame({"date": fresh_series.index.strftime("%Y-%m-%d"), "close": fresh_series.values}),
+                ],
+                ignore_index=True,
+            )
             save_price_cache(
                 cache_path,
-                pd.DataFrame({"date": fresh_series.index.strftime("%Y-%m-%d"), "close": fresh_series.values}),
+                combined,
             )
             fetch_error = None
             break
@@ -428,9 +494,10 @@ def fetch_qdii_asset(
     name: str,
     spot_rows: dict[str, pd.Series],
 ) -> AssetResult:
-    price_series = fetch_cn_etf_daily(symbol)
-    result = asset_from_series(name, price_series, "元", "新浪行情/东方财富")
     spot = spot_rows.get(symbol)
+    display_name = qdii_name_from_spot(symbol, name, spot)
+    price_series = fetch_cn_etf_daily(symbol)
+    result = asset_from_series(display_name, price_series, "元", "新浪行情/东方财富")
     if spot is None:
         result.note = "QDII现货溢价率抓取失败：东方财富现货列表未返回该基金。"
         return result
@@ -584,14 +651,14 @@ def collect_assets() -> list[AssetResult]:
     ]
 
     try:
-        qdii_spot_rows = fetch_qdii_spot_rows({"513500", "159941"})
+        qdii_spot_rows = fetch_qdii_spot_rows({symbol for symbol, _ in QDII_ASSETS})
     except Exception as exc:
         qdii_spot_rows = {}
         qdii_spot_error = str(exc)
     else:
         qdii_spot_error = ""
 
-    for symbol, name in [("513500", "标普500ETF博时 513500"), ("159941", "纳指ETF广发 159941")]:
+    for symbol, name in QDII_ASSETS:
         try:
             qdii_result = fetch_qdii_asset(symbol, name, qdii_spot_rows)
             if qdii_spot_error and not qdii_result.note:
@@ -648,7 +715,7 @@ def collect_assets() -> list[AssetResult]:
 
 
 def render_report(results: list[AssetResult]) -> str:
-    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z")
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     headers = ["标的", "日期", "最新价", "附加指标", *[label for label, _ in PERIODS], "来源"]
     lines = [
         "# 每日市场价格报告",
@@ -689,7 +756,7 @@ def render_feishu_card(results: list[AssetResult]) -> dict[str, object]:
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     groups = [
         ("美股", lambda item: item.name in US_STOCK_NAMES),
-        ("中国QDII", lambda item: item.name in QDII_NAMES),
+        ("中国QDII", is_qdii_result),
         ("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
         ("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
     ]
@@ -802,7 +869,7 @@ def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
     footer_height = 110
     groups = [
         ("美股", lambda item: item.name in US_STOCK_NAMES),
-        ("中国QDII", lambda item: item.name in QDII_NAMES),
+        ("中国QDII", is_qdii_result),
         ("黄金", lambda item: "黄金" in item.name or "AUUSDO" in item.name),
         ("锂矿锂盐", lambda item: "碳酸锂" in item.name or "锂辉石" in item.name),
     ]
@@ -939,17 +1006,27 @@ def render_report_image(results: list[AssetResult], output_path: Path) -> Path:
 
 
 def post_webhooks(report: str) -> None:
+    errors: list[str] = []
     feishu_url = os.environ.get("FEISHU_BOT_WEBHOOK_URL")
     if feishu_url:
-        requests.post(
-            feishu_url,
-            json={"msg_type": "text", "content": {"text": report[:3500]}},
-            timeout=20,
-        ).raise_for_status()
+        try:
+            requests.post(
+                feishu_url,
+                json={"msg_type": "text", "content": {"text": report[:3500]}},
+                timeout=20,
+            ).raise_for_status()
+        except Exception as exc:
+            errors.append(f"feishu webhook: {exc}")
 
     slack_url = os.environ.get("SLACK_WEBHOOK_URL")
     if slack_url:
-        requests.post(slack_url, json={"text": report[:3500]}, timeout=20).raise_for_status()
+        try:
+            requests.post(slack_url, json={"text": report[:3500]}, timeout=20).raise_for_status()
+        except Exception as exc:
+            errors.append(f"slack webhook: {exc}")
+
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 def send_feishu(report: str, report_date: str, results: list[AssetResult]) -> None:
@@ -1002,6 +1079,21 @@ def send_feishu(report: str, report_date: str, results: list[AssetResult]) -> No
     subprocess.run(command, check=True, cwd=command_cwd)
 
 
+def deliver_report(report: str, report_date: str, results: list[AssetResult]) -> list[str]:
+    errors: list[str] = []
+    for channel, sender in (
+        ("webhooks", lambda: post_webhooks(report)),
+        ("feishu", lambda: send_feishu(report, report_date, results)),
+    ):
+        try:
+            sender()
+        except Exception as exc:
+            message = f"{channel} delivery failed: {exc}"
+            errors.append(message)
+            print(f"[WARN] {message}", file=sys.stderr)
+    return errors
+
+
 def main() -> int:
     ensure_dirs()
     results = collect_assets()
@@ -1013,8 +1105,7 @@ def main() -> int:
     report_path.write_text(report, encoding="utf-8")
     latest_path.write_text(report, encoding="utf-8")
 
-    post_webhooks(report)
-    send_feishu(report, today, results)
+    deliver_report(report, today, results)
     print(report)
     return 0
 

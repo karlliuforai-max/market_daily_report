@@ -7,3 +7,7 @@ __pycache__/
 
 .codegraph/
 logs/
+
+# Local/generated preview artifacts. Keep formal daily reports under reports/YYYY-MM-DD.*.
+reports/preview*.png
+reports/test*.png
