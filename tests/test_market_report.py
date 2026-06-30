@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -541,7 +542,7 @@ class MarketReportTests(unittest.TestCase):
 
         report = market_report.render_report(results)
 
-        self.assertIn("总市值", report.splitlines()[4])
+        self.assertTrue(any(line.startswith("| 标的 | 日期 | 最新价 | 总市值 |") for line in report.splitlines()))
         self.assertIn("| QQQ | 2026-06-18 | 1.00 USD | 3,000.00亿美元 |", report)
         self.assertIn("| 黄金现货 Au99.99 | 2026-06-18 | 800.00 元/克 |  |", report)
 
@@ -733,7 +734,28 @@ class MarketReportTests(unittest.TestCase):
 
         self.assertEqual(post.call_count, 2)
 
-    def test_main_keeps_report_when_delivery_fails(self) -> None:
+    def test_send_feishu_includes_lark_cli_stderr_when_command_fails(self) -> None:
+        failure = market_report.subprocess.CalledProcessError(
+            returncode=2,
+            cmd=["lark-cli"],
+            output="stdout detail",
+            stderr="stderr detail",
+        )
+        with (
+            patch.dict(
+                market_report.os.environ,
+                {
+                    "FEISHU_REPORT_USER_ID": "ou_test",
+                    "FEISHU_REPORT_FORMAT": "markdown",
+                },
+                clear=True,
+            ),
+            patch.object(market_report.subprocess, "run", side_effect=failure),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stderr detail"):
+                market_report.send_feishu("# report", "2026-06-30", [])
+
+    def test_main_returns_nonzero_when_configured_feishu_delivery_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             reports_dir = Path(temp_dir)
             stdout = io.StringIO()
@@ -744,16 +766,172 @@ class MarketReportTests(unittest.TestCase):
                 patch.object(market_report, "REPORTS_DIR", reports_dir),
                 patch.object(market_report, "collect_assets", return_value=[]),
                 patch.object(market_report, "render_report", return_value="# report\n"),
-                patch.object(market_report, "post_webhooks", side_effect=RuntimeError("webhook failed")),
-                patch.object(market_report, "send_feishu") as send_feishu,
+                patch.dict(market_report.os.environ, {"FEISHU_REPORT_USER_ID": "ou_test"}, clear=True),
+                patch.object(market_report, "send_feishu", side_effect=RuntimeError("lark-cli failed")) as send_feishu,
             ):
                 exit_code = market_report.main()
 
             latest_report_exists = (reports_dir / "latest.md").exists()
+            metadata = json.loads((reports_dir / "latest.run.json").read_text(encoding="utf-8"))
 
-        self.assertEqual(exit_code, 0)
+        self.assertEqual(exit_code, 1)
         self.assertTrue(latest_report_exists)
         send_feishu.assert_called_once()
+        self.assertEqual(metadata["exit_code"], 1)
+        self.assertTrue(any(item["channel"] == "feishu" and not item["ok"] for item in metadata["delivery"]))
+
+    def test_main_no_send_writes_report_without_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            reports_dir = Path(temp_dir)
+            stdout = io.StringIO()
+            with (
+                contextlib.redirect_stdout(stdout),
+                patch.object(market_report, "REPORTS_DIR", reports_dir),
+                patch.object(market_report, "collect_assets", return_value=[]),
+                patch.object(market_report, "render_report", return_value="# report\n"),
+                patch.object(market_report, "deliver_report") as deliver_report,
+            ):
+                exit_code = market_report.main(["--no-send"])
+
+            metadata = json.loads((reports_dir / "latest.run.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, 0)
+        deliver_report.assert_not_called()
+        self.assertEqual(metadata["delivery"][0]["channel"], "delivery")
+        self.assertIn("skipped", metadata["delivery"][0]["message"])
+
+    def test_health_check_accepts_expected_launchd_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir) / "market_daily_report"
+            base_dir.mkdir()
+            (base_dir / "VERSION").write_text(market_report.PROJECT_VERSION + "\n", encoding="utf-8")
+            (base_dir / "run_daily_report.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            plist_path = Path(temp_dir) / "com.codex.market-daily-report.plist"
+            plist_path.write_bytes(
+                plistlib.dumps(
+                    {
+                        "Label": "com.codex.market-daily-report",
+                        "ProgramArguments": [str(base_dir / "run_daily_report.sh")],
+                        "WorkingDirectory": str(base_dir),
+                        "StartCalendarInterval": {"Hour": 9, "Minute": 0},
+                        "EnvironmentVariables": {
+                            "FEISHU_REPORT_FORMAT": "image",
+                            "FEISHU_REPORT_SEND_AS": "bot",
+                            "FEISHU_REPORT_USER_ID": "ou_test",
+                        },
+                    }
+                )
+            )
+
+            result = market_report.check_launchd_health(plist_path)
+
+        self.assertTrue(result.ok, result.messages)
+
+    def test_health_check_rejects_wrong_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir) / "market_daily_report"
+            base_dir.mkdir()
+            (base_dir / "VERSION").write_text(market_report.PROJECT_VERSION + "\n", encoding="utf-8")
+            (base_dir / "run_daily_report.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            plist_path = Path(temp_dir) / "com.codex.market-daily-report.plist"
+            plist_path.write_bytes(
+                plistlib.dumps(
+                    {
+                        "Label": "com.codex.market-daily-report",
+                        "ProgramArguments": [str(base_dir / "run_daily_report.sh")],
+                        "WorkingDirectory": str(base_dir),
+                        "StartCalendarInterval": {"Hour": 10, "Minute": 0},
+                        "EnvironmentVariables": {"FEISHU_REPORT_USER_ID": "ou_test"},
+                    }
+                )
+            )
+
+            result = market_report.check_launchd_health(plist_path)
+
+        self.assertFalse(result.ok)
+        self.assertTrue(any("9:00" in message for message in result.messages))
+
+    def test_assess_data_quality_flags_stale_missing_and_cached_data(self) -> None:
+        issues = market_report.assess_data_quality(
+            [
+                market_report.AssetResult(
+                    name="英伟达 NVDA",
+                    date="2026-06-01",
+                    price=None,
+                    unit="USD",
+                    source="test",
+                    changes={"1日": 25.0},
+                    note="使用本地缓存",
+                    market_cap_currency="USD",
+                )
+            ],
+            as_of=pd.Timestamp("2026-06-30"),
+        )
+
+        messages = [issue.message for issue in issues]
+        self.assertTrue(any("缺少最新价" in message for message in messages))
+        self.assertTrue(any("数据可能过旧" in message for message in messages))
+        self.assertTrue(any("本地缓存" in message for message in messages))
+        self.assertTrue(any("涨跌幅异常" in message for message in messages))
+
+    def test_assess_data_quality_does_not_flag_ordinary_long_term_moves(self) -> None:
+        issues = market_report.assess_data_quality(
+            [
+                market_report.AssetResult(
+                    name="QQQ",
+                    date="2026-06-29",
+                    price=1,
+                    unit="USD",
+                    source="test",
+                    changes={"1年": 25.0},
+                )
+            ],
+            as_of=pd.Timestamp("2026-06-30"),
+        )
+
+        self.assertFalse(any(issue.code == "extreme_change" for issue in issues))
+
+    def test_assess_data_quality_does_not_flag_history_cache_explanation_as_fallback(self) -> None:
+        issues = market_report.assess_data_quality(
+            [
+                market_report.AssetResult(
+                    name="SMM电池级碳酸锂现货",
+                    date="2026-06-30",
+                    price=1,
+                    unit="元/吨",
+                    source="SMM",
+                    changes={},
+                    note="历史涨跌幅依赖本地每日缓存，首次运行时历史周期会显示为 N/A。",
+                )
+            ],
+            as_of=pd.Timestamp("2026-06-30"),
+        )
+
+        self.assertFalse(any(issue.code == "cache_fallback" for issue in issues))
+
+    def test_qdii_asset_warns_when_spot_premium_disagrees_with_price_nav(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_path = Path(temp_dir) / "premium.csv"
+            spot_rows = {
+                "159612": pd.Series(
+                    {
+                        "名称": "标普500ETF国泰",
+                        "基金折价率": -5.0,
+                        "数据日期": "2026-06-18",
+                    }
+                )
+            }
+            price_series = pd.Series([1.0], index=[pd.Timestamp("2026-06-18")])
+            nav_series = pd.Series([0.98], index=[pd.Timestamp("2026-06-18")])
+
+            with (
+                patch.object(market_report, "fetch_cn_etf_daily", return_value=price_series),
+                patch.object(market_report, "fetch_qdii_nav_series", return_value=nav_series),
+                patch.object(market_report, "qdii_premium_cache_path", return_value=cache_path),
+            ):
+                result = market_report.fetch_qdii_asset("159612", "标普500ETF 159612", spot_rows)
+
+        self.assertTrue(any("溢价率交叉校验差异" in warning for warning in result.quality_warnings))
 
 
 if __name__ == "__main__":

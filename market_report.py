@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import hashlib
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -27,6 +29,11 @@ DATA_DIR = BASE_DIR / "data"
 REPORTS_DIR = BASE_DIR / "reports"
 LOGS_DIR = BASE_DIR / "logs"
 VERSION_FILE = BASE_DIR / "VERSION"
+LAUNCHD_LABEL = "com.codex.market-daily-report"
+LAUNCHD_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+EXPECTED_REPORT_HOUR = 9
+EXPECTED_REPORT_MINUTE = 0
+QDII_PREMIUM_MISMATCH_THRESHOLD = 2.0
 
 
 def read_project_version() -> str:
@@ -144,6 +151,7 @@ class AssetResult:
     extra_label: str = ""
     extra_value: float | None = None
     extra_changes: dict[str, float | None] = field(default_factory=dict)
+    quality_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -159,9 +167,171 @@ class ReportGroup:
     subsections: tuple[ReportSubsection, ...] = ()
 
 
+@dataclass(frozen=True)
+class DataQualityIssue:
+    asset: str
+    severity: str
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    channel: str
+    configured: bool
+    ok: bool
+    required: bool = False
+    message: str = ""
+    error: str = ""
+    message_id: str = ""
+
+
+@dataclass(frozen=True)
+class HealthCheckResult:
+    ok: bool
+    messages: list[str]
+
+
 def ensure_dirs() -> None:
     for directory in (DATA_DIR, REPORTS_DIR, LOGS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
+
+
+def parse_asset_date(value: str) -> pd.Timestamp | None:
+    try:
+        timestamp = pd.to_datetime(value, errors="coerce")
+    except Exception:
+        return None
+    if pd.isna(timestamp):
+        return None
+    return pd.Timestamp(timestamp).tz_localize(None).normalize()
+
+
+def freshness_limit_days(result: AssetResult) -> int:
+    if "(周)" in result.name or "周)" in result.name:
+        return 14
+    if result.source == "SMM" or result.name.startswith("SMM"):
+        return 7
+    return 5
+
+
+def should_expect_market_cap(result: AssetResult) -> bool:
+    if not result.market_cap_currency:
+        return False
+    if result.name in US_SP500_NAMES or result.name in US_NASDAQ_NAMES:
+        return False
+    return True
+
+
+def extreme_change_threshold(label: str) -> float:
+    thresholds = {
+        "1日": 15.0,
+        "7日": 20.0,
+        "15日": 25.0,
+        "30日": 35.0,
+        "3个月": 50.0,
+        "半年": 75.0,
+        "1年": 100.0,
+    }
+    return thresholds.get(label, 20.0)
+
+
+def assess_data_quality(
+    results: list[AssetResult],
+    as_of: pd.Timestamp | datetime | None = None,
+) -> list[DataQualityIssue]:
+    reference_date = pd.Timestamp(as_of or datetime.now()).tz_localize(None).normalize()
+    issues: list[DataQualityIssue] = []
+
+    for result in results:
+        asset_date = parse_asset_date(result.date)
+        if result.price is None:
+            issues.append(
+                DataQualityIssue(
+                    asset=result.name,
+                    severity="error",
+                    code="missing_price",
+                    message=f"{result.name} 缺少最新价。",
+                )
+            )
+        if asset_date is None:
+            issues.append(
+                DataQualityIssue(
+                    asset=result.name,
+                    severity="error",
+                    code="missing_date",
+                    message=f"{result.name} 缺少有效数据日期。",
+                )
+            )
+        else:
+            age_days = int((reference_date - asset_date).days)
+            limit_days = freshness_limit_days(result)
+            if age_days > limit_days:
+                issues.append(
+                    DataQualityIssue(
+                        asset=result.name,
+                        severity="warning",
+                        code="stale_data",
+                        message=f"{result.name} 数据可能过旧：{result.date}，距今 {age_days} 天。",
+                    )
+                )
+
+        if should_expect_market_cap(result) and result.market_cap is None:
+            issues.append(
+                DataQualityIssue(
+                    asset=result.name,
+                    severity="warning",
+                    code="missing_market_cap",
+                    message=f"{result.name} 缺少总市值。",
+                )
+            )
+
+        if "使用本地缓存" in result.note or "改用本地每日缓存" in result.note:
+            issues.append(
+                DataQualityIssue(
+                    asset=result.name,
+                    severity="warning",
+                    code="cache_fallback",
+                    message=f"{result.name} 使用本地缓存数据。",
+                )
+            )
+
+        for label, change in result.changes.items():
+            if change is not None and abs(change) >= extreme_change_threshold(label):
+                issues.append(
+                    DataQualityIssue(
+                        asset=result.name,
+                        severity="warning",
+                        code="extreme_change",
+                        message=f"{result.name} {label} 涨跌幅异常：{format_change(change)}。",
+                    )
+                )
+
+        for warning in result.quality_warnings:
+            issues.append(
+                DataQualityIssue(
+                    asset=result.name,
+                    severity="warning",
+                    code="quality_warning",
+                    message=f"{result.name} {warning}",
+                )
+            )
+
+    return issues
+
+
+def format_quality_summary(issues: list[DataQualityIssue], limit: int = 8) -> list[str]:
+    if not issues:
+        return []
+
+    lines = ["", "## 数据质量摘要"]
+    for issue in issues[:limit]:
+        level = "错误" if issue.severity == "error" else "警告"
+        lines.append(f"- [{level}] {issue.message}")
+    remaining = len(issues) - limit
+    if remaining > 0:
+        lines.append(f"- 另有 {remaining} 条数据质量提示，详见运行元数据。")
+    return lines
 
 
 def normalize_series(series: pd.Series) -> pd.Series:
@@ -809,6 +979,15 @@ def fetch_qdii_asset(
                 "close": (aligned["price"] / aligned["nav"] - 1) * 100,
             }
         )
+        aligned_date = pd.Timestamp(data_date)
+        if aligned_date in aligned.index:
+            calculated_premium = float((aligned.loc[aligned_date, "price"] / aligned.loc[aligned_date, "nav"] - 1) * 100)
+            mismatch = abs(calculated_premium - premium_rate)
+            if mismatch > QDII_PREMIUM_MISMATCH_THRESHOLD:
+                result.quality_warnings.append(
+                    f"溢价率交叉校验差异 {mismatch:.2f} 个百分点：现货 {premium_rate:.2f}%，"
+                    f"价格/NAV {calculated_premium:.2f}%。"
+                )
         note_suffix = "历史溢价率用历史收盘价/单位净值-1回填；当天溢价率用东方财富现货折价率反向换算。"
     except Exception as exc:
         historical = load_price_cache(cache_path)
@@ -1115,17 +1294,22 @@ def collect_assets() -> list[AssetResult]:
     return results
 
 
-def render_report(results: list[AssetResult]) -> str:
+def render_report(results: list[AssetResult], quality_issues: list[DataQualityIssue] | None = None) -> str:
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     headers = ["标的", "日期", "最新价", "总市值", "附加指标", *[label for label, _ in PERIODS], "来源"]
     lines = [
         "# 每日市场价格报告",
         "",
         f"生成时间：{generated_at}",
-        "",
-        "| " + " | ".join(headers) + " |",
-        "| " + " | ".join(["---"] * len(headers)) + " |",
     ]
+    lines.extend(format_quality_summary(quality_issues if quality_issues is not None else assess_data_quality(results)))
+    lines.extend(
+        [
+            "",
+            "| " + " | ".join(headers) + " |",
+            "| " + " | ".join(["---"] * len(headers)) + " |",
+        ]
+    )
 
     for result in ordered_results_for_report(results):
         row = [
@@ -1442,12 +1626,53 @@ def post_webhooks(report: str) -> None:
         raise RuntimeError("; ".join(errors))
 
 
-def send_feishu(report: str, report_date: str, results: list[AssetResult]) -> None:
+def webhooks_configured() -> bool:
+    return bool(os.environ.get("FEISHU_BOT_WEBHOOK_URL") or os.environ.get("SLACK_WEBHOOK_URL"))
+
+
+def feishu_configured() -> bool:
+    return bool(os.environ.get("FEISHU_REPORT_USER_ID") or os.environ.get("FEISHU_REPORT_CHAT_ID"))
+
+
+def find_message_id(payload: object) -> str:
+    if isinstance(payload, dict):
+        for key in ("message_id", "messageId", "id"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                return value
+        for value in payload.values():
+            found = find_message_id(value)
+            if found:
+                return found
+    if isinstance(payload, list):
+        for item in payload:
+            found = find_message_id(item)
+            if found:
+                return found
+    return ""
+
+
+def extract_message_id(stdout: str) -> str:
+    if not stdout.strip():
+        return ""
+    try:
+        return find_message_id(json.loads(stdout))
+    except json.JSONDecodeError:
+        return ""
+
+
+def send_feishu(report: str, report_date: str, results: list[AssetResult]) -> DeliveryResult:
     user_id = os.environ.get("FEISHU_REPORT_USER_ID")
     chat_id = os.environ.get("FEISHU_REPORT_CHAT_ID")
     send_as = os.environ.get("FEISHU_REPORT_SEND_AS", "bot")
     if not user_id and not chat_id:
-        return
+        return DeliveryResult(
+            channel="feishu",
+            configured=False,
+            ok=True,
+            required=False,
+            message="skipped: FEISHU_REPORT_USER_ID/FEISHU_REPORT_CHAT_ID not configured",
+        )
 
     lark_cli = shutil.which("lark-cli") or "/usr/local/bin/lark-cli"
     target_flag = "--chat-id" if chat_id else "--user-id"
@@ -1489,39 +1714,275 @@ def send_feishu(report: str, report_date: str, results: list[AssetResult]) -> No
     if message_format not in {"markdown", "image"}:
         command.extend(["--msg-type", "interactive"])
 
-    subprocess.run(command, check=True, cwd=command_cwd)
+    try:
+        completed = subprocess.run(command, check=True, cwd=command_cwd, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        details = "\n".join(
+            part
+            for part in (str(exc), exc.stderr or "", exc.stdout or "")
+            if part
+        )
+        raise RuntimeError(f"lark-cli failed: {details}") from exc
+    return DeliveryResult(
+        channel="feishu",
+        configured=True,
+        ok=True,
+        required=True,
+        message="sent",
+        message_id=extract_message_id(completed.stdout),
+    )
 
 
-def deliver_report(report: str, report_date: str, results: list[AssetResult]) -> list[str]:
-    errors: list[str] = []
-    for channel, sender in (
-        ("webhooks", lambda: post_webhooks(report)),
-        ("feishu", lambda: send_feishu(report, report_date, results)),
-    ):
+def deliver_report(report: str, report_date: str, results: list[AssetResult]) -> list[DeliveryResult]:
+    delivery_results: list[DeliveryResult] = []
+
+    if webhooks_configured():
         try:
-            sender()
+            post_webhooks(report)
+            delivery_results.append(
+                DeliveryResult(channel="webhooks", configured=True, ok=True, required=False, message="sent")
+            )
         except Exception as exc:
-            message = f"{channel} delivery failed: {exc}"
-            errors.append(message)
+            message = f"webhooks delivery failed: {exc}"
+            delivery_results.append(
+                DeliveryResult(channel="webhooks", configured=True, ok=False, required=False, error=str(exc))
+            )
             print(f"[WARN] {message}", file=sys.stderr)
-    return errors
+    else:
+        delivery_results.append(
+            DeliveryResult(
+                channel="webhooks",
+                configured=False,
+                ok=True,
+                required=False,
+                message="skipped: no webhook configured",
+            )
+        )
+
+    if feishu_configured():
+        try:
+            delivery_results.append(send_feishu(report, report_date, results))
+        except Exception as exc:
+            message = f"feishu delivery failed: {exc}"
+            delivery_results.append(
+                DeliveryResult(channel="feishu", configured=True, ok=False, required=True, error=str(exc))
+            )
+            print(f"[ERROR] {message}", file=sys.stderr)
+    else:
+        delivery_results.append(
+            DeliveryResult(
+                channel="feishu",
+                configured=False,
+                ok=True,
+                required=False,
+                message="skipped: FEISHU_REPORT_USER_ID/FEISHU_REPORT_CHAT_ID not configured",
+            )
+        )
+
+    if not webhooks_configured() and not feishu_configured():
+        print("[WARN] no delivery target configured; report saved locally only", file=sys.stderr)
+
+    return delivery_results
 
 
-def main() -> int:
+def strict_delivery_failed(delivery_results: list[DeliveryResult]) -> bool:
+    return any(result.required and result.configured and not result.ok for result in delivery_results)
+
+
+def write_run_metadata(
+    report_date: str,
+    generated_at: datetime,
+    quality_issues: list[DataQualityIssue],
+    delivery_results: list[DeliveryResult],
+    exit_code: int,
+) -> None:
+    payload = {
+        "version": PROJECT_VERSION,
+        "report_date": report_date,
+        "generated_at": generated_at.isoformat(timespec="seconds"),
+        "exit_code": exit_code,
+        "data_quality": {
+            "issue_count": len(quality_issues),
+            "issues": [asdict(issue) for issue in quality_issues],
+        },
+        "delivery": [asdict(result) for result in delivery_results],
+        "errors": [
+            result.error
+            for result in delivery_results
+            if result.error
+        ],
+    }
+    daily_path = REPORTS_DIR / f"{report_date}.run.json"
+    latest_path = REPORTS_DIR / "latest.run.json"
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    daily_path.write_text(content, encoding="utf-8")
+    latest_path.write_text(content, encoding="utf-8")
+
+
+def load_plist(path: Path) -> dict[str, object]:
+    return plistlib.loads(path.read_bytes())
+
+
+def start_calendar_intervals(plist: dict[str, object]) -> list[dict[str, object]]:
+    value = plist.get("StartCalendarInterval")
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def schedule_matches_expected(plist: dict[str, object]) -> bool:
+    for interval in start_calendar_intervals(plist):
+        if interval.get("Hour") == EXPECTED_REPORT_HOUR and interval.get("Minute") == EXPECTED_REPORT_MINUTE:
+            return True
+    return False
+
+
+def check_duplicate_launchd_jobs(plist_path: Path) -> list[str]:
+    messages: list[str] = []
+    try:
+        candidates = list(plist_path.parent.glob("*.plist"))
+    except OSError as exc:
+        return [f"WARN: 无法扫描 LaunchAgents 目录：{exc}"]
+
+    for candidate in candidates:
+        if candidate == plist_path:
+            continue
+        try:
+            data = load_plist(candidate)
+        except Exception:
+            continue
+        label = str(data.get("Label", ""))
+        program_args = " ".join(str(item) for item in data.get("ProgramArguments", []) if item)
+        working_dir = str(data.get("WorkingDirectory", ""))
+        haystack = f"{label} {program_args} {working_dir}"
+        if "market_daily_report" in haystack or "market-daily-report" in haystack:
+            messages.append(f"ERROR: 发现疑似重复旧任务：{candidate}")
+    return messages
+
+
+def check_launchd_health(plist_path: Path | None = None) -> HealthCheckResult:
+    path = plist_path or Path(os.environ.get("MARKET_REPORT_LAUNCHD_PLIST", str(LAUNCHD_PLIST)))
+    messages: list[str] = []
+
+    if not path.exists():
+        return HealthCheckResult(False, [f"ERROR: LaunchAgent plist 不存在：{path}"])
+
+    try:
+        plist = load_plist(path)
+    except Exception as exc:
+        return HealthCheckResult(False, [f"ERROR: 无法读取 LaunchAgent plist：{exc}"])
+
+    label = plist.get("Label")
+    if label != LAUNCHD_LABEL:
+        messages.append(f"ERROR: Label 应为 {LAUNCHD_LABEL}，实际为 {label}")
+
+    if schedule_matches_expected(plist):
+        messages.append("OK: 定时触发为 9:00")
+    else:
+        messages.append("ERROR: 定时触发必须为 9:00")
+
+    program_args = plist.get("ProgramArguments")
+    if not isinstance(program_args, list) or not program_args:
+        messages.append("ERROR: ProgramArguments 为空")
+        program_path = None
+    else:
+        program_path = Path(str(program_args[0])).expanduser()
+
+    working_directory_value = plist.get("WorkingDirectory")
+    if not isinstance(working_directory_value, str) or not working_directory_value:
+        messages.append("ERROR: WorkingDirectory 为空")
+        working_directory = None
+    else:
+        working_directory = Path(working_directory_value).expanduser()
+
+    if working_directory is not None:
+        if not working_directory.exists():
+            messages.append(f"ERROR: WorkingDirectory 不存在：{working_directory}")
+        expected_program = working_directory / "run_daily_report.sh"
+        if program_path == expected_program:
+            messages.append("OK: ProgramArguments 指向部署目录下的 run_daily_report.sh")
+        else:
+            messages.append(f"ERROR: ProgramArguments 应为 {expected_program}，实际为 {program_path}")
+
+        deployed_version_path = working_directory / "VERSION"
+        if not deployed_version_path.exists():
+            messages.append(f"ERROR: 部署目录缺少 VERSION：{deployed_version_path}")
+        else:
+            deployed_version = deployed_version_path.read_text(encoding="utf-8").strip()
+            if deployed_version == PROJECT_VERSION:
+                messages.append(f"OK: 部署版本与当前版本一致：{PROJECT_VERSION}")
+            else:
+                messages.append(f"ERROR: 部署版本 {deployed_version} 与当前版本 {PROJECT_VERSION} 不一致")
+
+    env_vars = plist.get("EnvironmentVariables")
+    if not isinstance(env_vars, dict):
+        messages.append("ERROR: EnvironmentVariables 为空")
+    else:
+        if not env_vars.get("FEISHU_REPORT_USER_ID") and not env_vars.get("FEISHU_REPORT_CHAT_ID"):
+            messages.append("ERROR: 缺少 FEISHU_REPORT_USER_ID 或 FEISHU_REPORT_CHAT_ID")
+        else:
+            messages.append("OK: 飞书接收目标已配置")
+        if env_vars.get("FEISHU_REPORT_FORMAT") != "image":
+            messages.append("WARN: FEISHU_REPORT_FORMAT 不是 image，可能不会发送新版图片模板")
+        if env_vars.get("FEISHU_REPORT_SEND_AS") != "bot":
+            messages.append("WARN: FEISHU_REPORT_SEND_AS 不是 bot")
+
+    messages.extend(check_duplicate_launchd_jobs(path))
+    ok = not any(message.startswith("ERROR:") for message in messages)
+    return HealthCheckResult(ok, messages)
+
+
+def run_health_check() -> int:
+    result = check_launchd_health()
+    for message in result.messages:
+        stream = sys.stderr if message.startswith("ERROR:") else sys.stdout
+        print(message, file=stream)
+    return 0 if result.ok else 1
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate and deliver the daily market report.")
+    parser.add_argument("--no-send", action="store_true", help="generate local report files without sending")
+    parser.add_argument("--health-check", action="store_true", help="validate launchd deployment without fetching data")
+    return parser.parse_args([] if argv is None else argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.health_check:
+        return run_health_check()
+
     ensure_dirs()
+    generated_at = datetime.now()
     results = collect_assets()
-    report = render_report(results)
+    quality_issues = assess_data_quality(results)
+    report = render_report(results, quality_issues)
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = generated_at.strftime("%Y-%m-%d")
     report_path = REPORTS_DIR / f"{today}.md"
     latest_path = REPORTS_DIR / "latest.md"
     report_path.write_text(report, encoding="utf-8")
     latest_path.write_text(report, encoding="utf-8")
 
-    deliver_report(report, today, results)
+    if args.no_send:
+        delivery_results = [
+            DeliveryResult(
+                channel="delivery",
+                configured=False,
+                ok=True,
+                required=False,
+                message="skipped by --no-send",
+            )
+        ]
+    else:
+        delivery_results = deliver_report(report, today, results)
+    exit_code = 1 if strict_delivery_failed(delivery_results) else 0
+    write_run_metadata(today, generated_at, quality_issues, delivery_results, exit_code)
     print(report)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

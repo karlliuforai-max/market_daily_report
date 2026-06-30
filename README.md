@@ -1,8 +1,8 @@
 # Daily Market Report
 
-当前版本：`0.3.1`。版本记录见 `CHANGELOG.md`，开发与维护说明见 `docs/DEVELOPMENT.md`。
+当前版本：`0.4.0`。版本记录见 `CHANGELOG.md`，开发与维护说明见 `docs/DEVELOPMENT.md`。
 
-每天上午 10:00 生成市场价格报告，覆盖：
+每天上午 9:00 生成市场价格报告，覆盖：
 
 - QQQ
 - QQQM
@@ -16,7 +16,7 @@
 - SMM 锂辉石原矿(CIF中国)(周)：取 Li2O:1.2%-1.5% 区间低值，并按 USDCNY 换算成人民币
 - SMM 锂辉石(中国现货)：取 Li2O:5%-5.5% 区间低值
 
-报告输出到 `reports/YYYY-MM-DD.md` 和 `reports/latest.md`。
+报告输出到 `reports/YYYY-MM-DD.md` 和 `reports/latest.md`，每次运行的版本、数据质量和投递状态会写入 `reports/YYYY-MM-DD.run.json` 与 `reports/latest.run.json`。
 
 股票/基金类资产会展示总市值。美股板块按“标普、纳指、个股”分组，中国 QDII 按“标普、纳指、港股”分组；排序只在各子板块内按总市值降序进行。黄金、碳酸锂、锂辉石等商品报价不展示总市值。
 
@@ -55,6 +55,18 @@ macOS 定时任务可参考 `com.codex.market-daily-report.plist`，加载前需
 ./run_daily_report.sh
 ```
 
+只生成本地报告、不发送：
+
+```bash
+./.venv/bin/python market_report.py --no-send
+```
+
+检查 launchd 触发时间、部署路径、版本和飞书目标：
+
+```bash
+./.venv/bin/python market_report.py --health-check
+```
+
 ## 本地测试
 
 ```bash
@@ -77,4 +89,4 @@ macOS 定时任务可参考 `com.codex.market-daily-report.plist`，加载前需
 - `FEISHU_REPORT_SEND_AS`
 - `FEISHU_REPORT_FORMAT`：`image`、`card` 或 `markdown`
 
-推送通道失败不会阻止 Markdown 报告落盘；失败信息会写入标准错误日志。
+Markdown 报告会先落盘；如果已配置飞书接收目标但发送失败，本次运行会返回非零退出码，并把失败原因写入标准错误日志和运行元数据。webhook 是辅助通道，不会掩盖飞书主通道失败。
